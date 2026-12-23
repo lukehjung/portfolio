@@ -1,15 +1,21 @@
 export default {
-  // v2.1.0 - Multi-region support enabled
-  // Notice we added the `ctx` parameter here so we can hook into Cloudflare's cache
+  // v2.2.0 - Multi-region support with 2-minute sustained rate-limit protection,
+  // shared KV TTL caching, Retry-After handling, and capped incremental match fetching
   async fetch(request, env, ctx) {
+    const PROFILE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+    const PARTIAL_TTL_MS = 2 * 60 * 1000; // 2 minutes when capped or rate-limited
+    const REFRESH_COOLDOWN_MS = 2 * 60 * 1000; // Prevent refresh=true spam
+    const MAX_NEW_MATCHES_PER_REQUEST = 20; // Keeps uncached lookups well under 100 req / 2 min
+    const MATCH_REQUEST_DELAY_MS = 100; // <= 10 req/s (burst limit is 20 req/s)
+
+    const CORS_HEADERS = {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type",
+    };
+
     if (request.method === "OPTIONS") {
-      return new Response(null, {
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type",
-        }
-      });
+      return new Response(null, { headers: CORS_HEADERS });
     }
 
     const url = new URL(request.url);
@@ -38,74 +44,158 @@ export default {
       return regions[region.toLowerCase()] || regions['na'];
     }
 
+    function getRateLimitInfo(res) {
+      const rawRetryAfter = res.headers.get("Retry-After");
+      const parsedRetryAfter = rawRetryAfter ? Number(rawRetryAfter) : NaN;
+      return {
+        retryAfter: Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0 ? parsedRetryAfter : null,
+        rateLimitType: res.headers.get("X-Rate-Limit-Type") || null,
+        appCount: res.headers.get("X-App-Rate-Limit-Count") || null,
+        methodCount: res.headers.get("X-Method-Rate-Limit-Count") || null,
+      };
+    }
+
+    function buildErrorResponse(status, message, rateLimitInfo = null) {
+      const respHeaders = {
+        "Content-Type": "application/json",
+        ...CORS_HEADERS,
+      };
+      const body = { error: message };
+      if (status === 429 && rateLimitInfo) {
+        if (rateLimitInfo.retryAfter !== null) {
+          respHeaders["Retry-After"] = String(rateLimitInfo.retryAfter);
+          body.retryAfter = rateLimitInfo.retryAfter;
+        }
+        if (rateLimitInfo.rateLimitType) {
+          body.rateLimitType = rateLimitInfo.rateLimitType;
+        }
+      }
+      return new Response(JSON.stringify(body), { status, headers: respHeaders });
+    }
+
     if (pathParts[0] === 'api' && pathParts[1] === 'tft' && pathParts[2] === 'profile') {
       const region = pathParts[3];
       const gameName = pathParts[4];
       const tagLine = pathParts[5];
 
-      if (!gameName || !tagLine) return new Response("Missing identifiers", { status: 400 });
+      if (!region || !gameName || !tagLine) {
+        return new Response("Missing identifiers", { status: 400, headers: CORS_HEADERS });
+      }
 
-      const routing = getRegionalRouting(region);
+      const regionLower = region.toLowerCase();
+      const gameNameLower = gameName.toLowerCase();
+      const tagLineLower = tagLine.toLowerCase();
+
+      const routing = getRegionalRouting(regionLower);
       const forceRefresh = url.searchParams.get('refresh') === 'true';
 
-      // 1. Initialize the Cloudflare Cache
-      const cacheUrl = new URL(request.url);
-      cacheUrl.searchParams.delete('refresh'); // Prevent cache key fragmentation
-      const cacheKey = new Request(cacheUrl.toString(), request);
+      // 1. Initialize the normalized Cloudflare Edge Cache key (case-insensitive)
+      const cacheUrl = new URL(
+        `/api/tft/profile/${regionLower}/${gameNameLower}/${tagLineLower}`,
+        url.origin
+      );
+      const cacheKey = new Request(cacheUrl.toString(), { method: "GET" });
       const cache = caches.default;
-      
-      // 2. Check if this exact player has been fetched in the last 30 minutes
-      let response = null;
+
+      // 2. Check edge cache first when not forcing a refresh
       if (!forceRefresh) {
-        response = await cache.match(cacheKey);
-      }
-      if (response) {
-        // We found a cached version! Return it instantly to save Riot API calls.
-        const newHeaders = new Headers(response.headers);
-        newHeaders.set("Access-Control-Allow-Origin", "*");
-        return new Response(response.body, {
-          status: response.status,
-          statusText: response.statusText,
-          headers: newHeaders
-        });
+        const edgeResponse = await cache.match(cacheKey);
+        if (edgeResponse) {
+          const newHeaders = new Headers(edgeResponse.headers);
+          newHeaders.set("Access-Control-Allow-Origin", "*");
+          newHeaders.set("X-Cache-Status", "HIT-EDGE");
+          return new Response(edgeResponse.body, {
+            status: edgeResponse.status,
+            statusText: edgeResponse.statusText,
+            headers: newHeaders,
+          });
+        }
       }
 
       const headers = { "X-Riot-Token": env.RIOT_API_KEY };
-      const kvKey = `profile_${region.toLowerCase()}_${gameName.toLowerCase()}_${tagLine.toLowerCase()}`;
+      const kvKey = `profile_${regionLower}_${gameNameLower}_${tagLineLower}`;
+      const now = Date.now();
+      let cachedKvPayload = null;
 
-      const handleFallback = async (errResp, status = 500) => {
-        if (env.TFT_CACHE) {
-          try {
-            const cachedValue = await env.TFT_CACHE.get(kvKey);
-            if (cachedValue) {
-              const payload = JSON.parse(cachedValue);
-              payload.isStale = true;
-              return new Response(JSON.stringify(payload), {
+      // 3. Check shared KV cache (shared across Cloudflare PoPs) before calling Riot
+      if (env.TFT_CACHE) {
+        try {
+          const cachedValue = await env.TFT_CACHE.get(kvKey);
+          if (cachedValue) {
+            cachedKvPayload = JSON.parse(cachedValue);
+            const ageMs = typeof cachedKvPayload.fetchedAt === 'number'
+              ? now - cachedKvPayload.fetchedAt
+              : Infinity;
+            const cacheUntil = typeof cachedKvPayload.cacheUntil === 'number'
+              ? cachedKvPayload.cacheUntil
+              : 0;
+            const withinTtl = !forceRefresh && now < cacheUntil;
+            const withinRefreshCooldown = forceRefresh && ageMs < REFRESH_COOLDOWN_MS;
+
+            if (withinTtl || withinRefreshCooldown) {
+              const remainingSeconds = Math.max(
+                10,
+                Math.floor(((withinTtl ? cacheUntil : (cachedKvPayload.fetchedAt + REFRESH_COOLDOWN_MS)) - now) / 1000)
+              );
+              const kvResponse = new Response(JSON.stringify(cachedKvPayload), {
                 status: 200,
-                headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
+                headers: {
+                  "Content-Type": "application/json",
+                  ...CORS_HEADERS,
+                  "Cache-Control": `s-maxage=${remainingSeconds}`,
+                  "X-Cache-Status": withinRefreshCooldown ? "HIT-KV-COOLDOWN" : "HIT-KV",
+                },
               });
+              ctx.waitUntil(cache.put(cacheKey, kvResponse.clone()));
+              return kvResponse;
             }
-          } catch (e) {}
+          }
+        } catch (e) {
+          cachedKvPayload = null;
+        }
+      }
+
+      const handleFallback = (errResp, status = 500, staleReason = "upstream_error") => {
+        if (cachedKvPayload) {
+          const fallbackPayload = {
+            ...cachedKvPayload,
+            isStale: true,
+            staleReason,
+          };
+          return new Response(JSON.stringify(fallbackPayload), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              ...CORS_HEADERS,
+              "X-Cache-Status": "STALE-KV",
+            },
+          });
         }
         if (errResp) return errResp;
-        return new Response(JSON.stringify({ error: "Failed to fetch from Riot" }), { status, headers: { "Access-Control-Allow-Origin": "*" } });
+        return buildErrorResponse(status, "Failed to fetch from Riot");
+      };
+
+      const checkUpstreamError = async (res, label) => {
+        if (res.ok) return null;
+        const errorData = await res.json().catch(() => ({}));
+        const message = errorData.status?.message || `Riot API Error (${label})`;
+        if (res.status === 429) {
+          const rl = getRateLimitInfo(res);
+          return handleFallback(buildErrorResponse(429, message, rl), 429, "rate_limited");
+        }
+        return handleFallback(buildErrorResponse(res.status, message), res.status, "upstream_error");
       };
 
       try {
         const accountRes = await fetch(`https://${routing.cluster}.api.riotgames.com/riot/account/v1/accounts/by-riot-id/${gameName}/${tagLine}`, { headers });
-        if (!accountRes.ok) {
-          const errorData = await accountRes.json().catch(() => ({}));
-          const errStatus = accountRes.status;
-          const errResp = new Response(JSON.stringify({ error: errorData.status?.message || "Riot API Error" }), { 
-            status: errStatus, 
-            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } 
-          });
-          return handleFallback(errResp, errStatus);
-        }
+        const accountErr = await checkUpstreamError(accountRes, "account-v1");
+        if (accountErr) return accountErr;
         const accountData = await accountRes.json();
         const puuid = accountData.puuid;
 
         const summonerRes = await fetch(`https://${routing.platform}.api.riotgames.com/tft/summoner/v1/summoners/by-puuid/${puuid}`, { headers });
+        const summonerErr = await checkUpstreamError(summonerRes, "tft-summoner-v1");
+        if (summonerErr) return summonerErr;
         const summonerData = await summonerRes.json();
 
         let leagueData = [];
@@ -115,18 +205,38 @@ export default {
         if (puuidLeagueRes.ok) {
           leagueData = await puuidLeagueRes.json();
           debugLog = "Success using tft-league-v1/by-puuid";
+        } else if (puuidLeagueRes.status === 429) {
+          const rl = getRateLimitInfo(puuidLeagueRes);
+          return handleFallback(
+            buildErrorResponse(429, "Riot API rate limit exceeded (tft-league-v1)", rl),
+            429,
+            "rate_limited"
+          );
         } else {
           const lolSummonerRes = await fetch(`https://${routing.platform}.api.riotgames.com/lol/summoner/v4/summoners/by-puuid/${puuid}`, { headers });
-          if (lolSummonerRes.ok) {
+          if (lolSummonerRes.status === 429) {
+            const rl = getRateLimitInfo(lolSummonerRes);
+            return handleFallback(
+              buildErrorResponse(429, "Riot API rate limit exceeded (lol-summoner-v4)", rl),
+              429,
+              "rate_limited"
+            );
+          } else if (lolSummonerRes.ok) {
             const lolSummonerData = await lolSummonerRes.json().catch(() => ({}));
-            
             const possibleId = lolSummonerData.id || lolSummonerData.summonerId || summonerData.id || summonerData.summonerId;
-            
+
             if (possibleId) {
               const leagueRes = await fetch(`https://${routing.platform}.api.riotgames.com/tft/league/v1/entries/by-summoner/${possibleId}`, { headers });
               if (leagueRes.ok) {
                 leagueData = await leagueRes.json();
                 debugLog = "Success using legacy summonerId: " + possibleId;
+              } else if (leagueRes.status === 429) {
+                const rl = getRateLimitInfo(leagueRes);
+                return handleFallback(
+                  buildErrorResponse(429, "Riot API rate limit exceeded (tft-league-v1/by-summoner)", rl),
+                  429,
+                  "rate_limited"
+                );
               } else {
                 debugLog = "Failed fetching league by summonerId: " + leagueRes.status;
               }
@@ -139,69 +249,114 @@ export default {
           }
         }
 
-        // 1. Fetch up to 100 recent match IDs
+        // 4. Fetch up to 100 recent match IDs; bail cleanly on error instead of overwriting KV with []
         const matchRes = await fetch(`https://${routing.cluster}.api.riotgames.com/tft/match/v1/matches/by-puuid/${puuid}/ids?count=100`, { headers });
-        const matchIds = matchRes.ok ? await matchRes.json() : [];
+        if (!matchRes.ok) {
+          const matchErr = await checkUpstreamError(matchRes, "tft-match-v1/ids");
+          if (matchErr) return matchErr;
+        }
+        const matchIds = await matchRes.json();
 
         let matchHistory = [];
-        
+        let rateLimited = false;
+        let rateLimitRetryAfterMs = 0;
+        let remainingMatches = 0;
+
         if (Array.isArray(matchIds) && matchIds.length > 0) {
-          const missingIds = [];
-          
-          // 2. Look up all Match IDs in KV in parallel
-          const kvPromises = matchIds.map(async (id) => {
-             if (!env.TFT_CACHE) return { id, data: null };
-             try {
-                const cached = await env.TFT_CACHE.get(`match_${id}`);
-                return { id, data: cached ? JSON.parse(cached) : null };
-             } catch (e) {
-                return { id, data: null };
-             }
-          });
-          
-          const kvResults = await Promise.all(kvPromises);
-          
-          for (const result of kvResults) {
-             if (result.data) {
-                matchHistory.push(result.data);
-             } else {
-                missingIds.push(result.id);
-             }
+          // Seed with matches already present in the cached profile payload to skip redundant KV reads
+          const knownMatches = new Map();
+          if (Array.isArray(cachedKvPayload?.matchHistory)) {
+            for (const m of cachedKvPayload.matchHistory) {
+              if (m?.metadata?.match_id) knownMatches.set(m.metadata.match_id, m);
+            }
           }
 
-          // 3. Fetch all missing matches up to the 100 limit
-          const idsToFetch = missingIds;
-          
-          if (idsToFetch.length > 0) {
-             debugLog += ` | Fetching ${idsToFetch.length} new matches`;
-             
-             // Fetch sequentially to prevent hitting burst rate limits (20/sec)
-             for (const id of idsToFetch) {
-               try {
-                 const res = await fetch(`https://${routing.cluster}.api.riotgames.com/tft/match/v1/matches/${id}`, { headers });
-                 if (res.ok) {
-                   const matchData = await res.json();
-                   matchHistory.push(matchData);
-                   // Cache it indefinitely!
-                   if (env.TFT_CACHE) {
-                     ctx.waitUntil(env.TFT_CACHE.put(`match_${id}`, JSON.stringify(matchData)));
-                   }
-                 }
-               } catch (e) {
-                 debugLog += ` | Failed match ${id}`;
-               }
-               // Delay to respect 20 requests per 1 second limit
-               await new Promise(r => setTimeout(r, 60));
-             }
+          const missingIds = [];
+          const idsNeedingKvLookup = [];
+
+          for (const id of matchIds) {
+            if (knownMatches.has(id)) {
+              matchHistory.push(knownMatches.get(id));
+            } else {
+              idsNeedingKvLookup.push(id);
+            }
           }
-          
+
+          // Look up remaining match IDs in KV in parallel
+          if (idsNeedingKvLookup.length > 0) {
+            const kvPromises = idsNeedingKvLookup.map(async (id) => {
+              if (!env.TFT_CACHE) return { id, data: null };
+              try {
+                const cached = await env.TFT_CACHE.get(`match_${id}`);
+                return { id, data: cached ? JSON.parse(cached) : null };
+              } catch (e) {
+                return { id, data: null };
+              }
+            });
+
+            const kvResults = await Promise.all(kvPromises);
+            for (const result of kvResults) {
+              if (result.data) {
+                matchHistory.push(result.data);
+              } else {
+                missingIds.push(result.id);
+              }
+            }
+          }
+
+          // 5. Cap uncached match fetches per request to respect the 100 req / 2 min limit
+          const idsToFetch = missingIds.slice(0, MAX_NEW_MATCHES_PER_REQUEST);
+          remainingMatches = missingIds.length - idsToFetch.length;
+
+          if (idsToFetch.length > 0) {
+            debugLog += ` | Fetching ${idsToFetch.length} of ${missingIds.length} uncached matches`;
+
+            for (let i = 0; i < idsToFetch.length; i++) {
+              const id = idsToFetch[i];
+              try {
+                const res = await fetch(`https://${routing.cluster}.api.riotgames.com/tft/match/v1/matches/${id}`, { headers });
+                if (res.status === 429) {
+                  const rl = getRateLimitInfo(res);
+                  rateLimited = true;
+                  remainingMatches = missingIds.length - i;
+                  rateLimitRetryAfterMs = rl.retryAfter ? rl.retryAfter * 1000 : PARTIAL_TTL_MS;
+                  debugLog += ` | Rate limited at match ${id} (type=${rl.rateLimitType || 'unknown'}, retryAfter=${rl.retryAfter ?? 'n/a'}, app=${rl.appCount || 'n/a'}, method=${rl.methodCount || 'n/a'})`;
+                  break; // Stop immediately so we don't extend the rate-limit window
+                }
+                if (res.ok) {
+                  const matchData = await res.json();
+                  matchHistory.push(matchData);
+                  // Cache completed matches indefinitely
+                  if (env.TFT_CACHE) {
+                    ctx.waitUntil(env.TFT_CACHE.put(`match_${id}`, JSON.stringify(matchData)));
+                  }
+                } else {
+                  debugLog += ` | Failed match ${id} (${res.status})`;
+                }
+              } catch (e) {
+                debugLog += ` | Failed match ${id}`;
+              }
+
+              if (i < idsToFetch.length - 1) {
+                await new Promise(r => setTimeout(r, MATCH_REQUEST_DELAY_MS));
+              }
+            }
+          }
+
           // Sort match history by game_datetime descending
           matchHistory.sort((a, b) => {
-             const timeA = a.info?.game_datetime || 0;
-             const timeB = b.info?.game_datetime || 0;
-             return timeB - timeA;
+            const timeA = a.info?.game_datetime || 0;
+            const timeB = b.info?.game_datetime || 0;
+            return timeB - timeA;
           });
         }
+
+        const isPartial = rateLimited || remainingMatches > 0;
+        const completedAt = Date.now();
+        const ttlMs = rateLimited
+          ? Math.min(Math.max(rateLimitRetryAfterMs, 60 * 1000), 5 * 60 * 1000)
+          : (isPartial ? PARTIAL_TTL_MS : PROFILE_TTL_MS);
+        const ttlSeconds = Math.floor(ttlMs / 1000);
 
         const responsePayload = {
           account: accountData,
@@ -210,32 +365,35 @@ export default {
           recentMatches: matchIds,
           matchHistory: matchHistory,
           debugLog: debugLog,
-          region: region // Store region in payload
+          region: regionLower,
+          fetchedAt: completedAt,
+          cacheUntil: completedAt + ttlMs,
+          ...(isPartial ? { isPartial: true, remainingMatches } : {}),
+          ...(rateLimited ? { rateLimited: true } : {}),
         };
 
-        // 3. Create the response and tell Cloudflare to cache it for 1800 seconds (30 minutes)
-        response = new Response(JSON.stringify(responsePayload), {
-          headers: { 
-            "Content-Type": "application/json", 
-            "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "s-maxage=1800" 
+        // 6. Save response to edge cache and shared KV with appropriate TTL
+        const response = new Response(JSON.stringify(responsePayload), {
+          headers: {
+            "Content-Type": "application/json",
+            ...CORS_HEADERS,
+            "Cache-Control": `s-maxage=${ttlSeconds}`,
+            "X-Cache-Status": "MISS",
           }
         });
 
-        // 4. Save the new data into the cache
         ctx.waitUntil(cache.put(cacheKey, response.clone()));
-        
-        // 5. Persist the response in KV indefinitely
+
         if (env.TFT_CACHE) {
           ctx.waitUntil(env.TFT_CACHE.put(kvKey, JSON.stringify(responsePayload)));
         }
 
         return response;
       } catch (err) {
-        return handleFallback(null, 500);
+        return handleFallback(null, 500, "unexpected_error");
       }
     }
 
-    return new Response("Endpoint not found", { status: 404 });
+    return new Response("Endpoint not found", { status: 404, headers: CORS_HEADERS });
   }
 };

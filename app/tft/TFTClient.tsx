@@ -50,6 +50,242 @@ interface TFTProfileData {
   recentMatches: string[];
   matchHistory?: TFTMatch[];
   region: string;
+  isPartial?: boolean;
+  remainingMatches?: number;
+  rateLimited?: boolean;
+  isStale?: boolean;
+}
+
+interface SquadGroup {
+  id: string;
+  label: string;
+  accounts: { name: string; tag: string; region: string }[];
+}
+
+interface DisplayEntry {
+  id: string;
+  displayName: string;
+  subtitle: string;
+  isGroup: boolean;
+  groupAccounts: TFTProfileData[];
+  puuids: Set<string>;
+  matchAccountMap: Record<string, string>;
+  primaryProfile: TFTProfileData;
+  matchHistory: TFTMatch[];
+  rankedSum: { wins: number; losses: number } | null;
+  bestRanked: TFTRankedStat | null;
+  rankScore: number;
+  displayRank: string;
+  displayLP: number;
+  hasPartial: boolean;
+  totalRemainingMatches: number;
+}
+
+const SQUAD_GROUPS: SquadGroup[] = [
+  { id: 'hyun', label: 'Hyun', accounts: [{ name: 'Hyun', tag: 'JUNG', region: 'na' }] },
+  { id: 'yunjin', label: 'yunjin', accounts: [{ name: 'yunjin', tag: 'downb', region: 'na' }] },
+  { id: 'lenate', label: 'lenate', accounts: [{ name: 'lenate', tag: 'na2', region: 'na' }] },
+  {
+    id: 'rchow',
+    label: 'rchow399',
+    accounts: [
+      { name: 'rchow399', tag: '7432', region: 'na' },
+      { name: 'randymountainpig', tag: 'na1', region: 'na' },
+    ],
+  },
+];
+
+const TIER_VALUES: Record<string, number> = {
+  CHALLENGER: 90000, GRANDMASTER: 80000, MASTER: 70000,
+  DIAMOND: 60000, EMERALD: 50000, PLATINUM: 40000,
+  GOLD: 30000, SILVER: 20000, BRONZE: 10000, IRON: 0
+};
+const RANK_VALUES: Record<string, number> = { 'I': 3000, 'II': 2000, 'III': 1000, 'IV': 0 };
+
+function getRankedScore(ranked: TFTRankedStat | null): { score: number; displayRank: string; displayLP: number } {
+  if (!ranked) return { score: -10000, displayRank: 'Unranked', displayLP: 0 };
+  const score = (TIER_VALUES[ranked.tier] || 0) + (RANK_VALUES[ranked.rank] || 0) + ranked.leaguePoints;
+  const displayRank = ['CHALLENGER', 'GRANDMASTER', 'MASTER'].includes(ranked.tier)
+    ? ranked.tier
+    : `${ranked.tier} ${ranked.rank}`;
+  return { score, displayRank, displayLP: ranked.leaguePoints };
+}
+
+function getRankedTft(profile: TFTProfileData): TFTRankedStat | null {
+  const rankedList = Array.isArray(profile.ranked) ? profile.ranked : [];
+  return rankedList.find(r => r.queueType === 'RANKED_TFT') || null;
+}
+
+function findSquadGroup(profile: TFTProfileData): SquadGroup | null {
+  const region = (profile.region || 'na').toLowerCase();
+  const name = (profile.account?.gameName || '').toLowerCase();
+  const tag = (profile.account?.tagLine || '').toLowerCase();
+  return SQUAD_GROUPS.find(group =>
+    group.accounts.some(a => a.region.toLowerCase() === region && a.name.toLowerCase() === name && a.tag.toLowerCase() === tag)
+  ) || null;
+}
+
+function buildDisplayEntry(id: string, displayName: string, accounts: TFTProfileData[], isGroup: boolean): DisplayEntry {
+  // Rank accounts to pick the best ranked entry and primary icon/profile
+  let bestRanked: TFTRankedStat | null = null;
+  let bestScore = -10000;
+  let bestDisplayRank = 'Unranked';
+  let bestDisplayLP = 0;
+  let primaryProfile = accounts[0];
+  let totalWins = 0;
+  let totalLosses = 0;
+  let hasRanked = false;
+  let hasPartial = false;
+  let totalRemainingMatches = 0;
+
+  const puuids = new Set<string>();
+  const matchMap = new Map<string, TFTMatch>();
+  const matchAccountMap: Record<string, string> = {};
+
+  for (const profile of accounts) {
+    if (profile.account?.puuid) puuids.add(profile.account.puuid);
+    if (profile.isPartial) {
+      hasPartial = true;
+      totalRemainingMatches += profile.remainingMatches || 0;
+    }
+
+    const r = getRankedTft(profile);
+    if (r) {
+      hasRanked = true;
+      totalWins += r.wins || 0;
+      totalLosses += r.losses || 0;
+      const scored = getRankedScore(r);
+      if (scored.score > bestScore) {
+        bestScore = scored.score;
+        bestRanked = r;
+        bestDisplayRank = scored.displayRank;
+        bestDisplayLP = scored.displayLP;
+        primaryProfile = profile;
+      }
+    }
+
+    const accountLabel = `${profile.account.gameName}#${profile.account.tagLine}`;
+    for (const match of profile.matchHistory || []) {
+      const matchId = match?.metadata?.match_id;
+      if (!matchId) continue;
+      if (!matchMap.has(matchId)) {
+        matchMap.set(matchId, match);
+        matchAccountMap[matchId] = accountLabel;
+      }
+    }
+  }
+
+  const mergedMatches = Array.from(matchMap.values()).sort((a, b) => {
+    const timeA = a.info?.game_datetime || 0;
+    const timeB = b.info?.game_datetime || 0;
+    return timeB - timeA;
+  });
+
+  const subtitle = isGroup
+    ? `Combined (${accounts.length} ${accounts.length === 1 ? 'account' : 'accounts'})`
+    : `#${primaryProfile.account.tagLine}`;
+
+  return {
+    id,
+    displayName,
+    subtitle,
+    isGroup,
+    groupAccounts: accounts,
+    puuids,
+    matchAccountMap,
+    primaryProfile,
+    matchHistory: mergedMatches,
+    rankedSum: hasRanked ? { wins: totalWins, losses: totalLosses } : null,
+    bestRanked,
+    rankScore: bestScore,
+    displayRank: bestDisplayRank,
+    displayLP: bestDisplayLP,
+    hasPartial,
+    totalRemainingMatches,
+  };
+}
+
+function computeEntryStats(entry: DisplayEntry) {
+  const allMatchHistory = entry.matchHistory || [];
+  const currentSetCoreName = allMatchHistory[0]?.info?.tft_set_core_name;
+  const matchHistory = currentSetCoreName
+    ? allMatchHistory.filter(m => m.info?.tft_set_core_name === currentSetCoreName)
+    : allMatchHistory;
+
+  const myStatsList: TFTParticipant[] = [];
+  matchHistory.forEach(match => {
+    const p = match.info?.participants?.find(part => entry.puuids.has(part.puuid));
+    if (p) myStatsList.push(p);
+  });
+
+  const placements = myStatsList.map(p => p.placement);
+  const avgPlacement = placements.length ? (placements.reduce((a, b) => a + b, 0) / placements.length) : 0;
+  const top4Count = placements.filter(p => p <= 4).length;
+  let top4Rate = placements.length ? (top4Count / placements.length) * 100 : 0;
+  let totalGames = placements.length;
+  const winCount = placements.filter(p => p === 1).length;
+  const winRate = placements.length ? (winCount / placements.length) * 100 : 0;
+
+  const currentSetPrefix = myStatsList.length > 0 && myStatsList[0].traits?.length > 0
+    ? myStatsList[0].traits.find(t => t.name.includes('_'))?.name.split('_')[0]
+    : null;
+
+  const traitCounts: Record<string, number> = {};
+  const ignoreTerms = ['Trait', 'Tank', 'Unique', 'Boss', 'Undetermined', 'Teamup'];
+  const nameMap: Record<string, string> = {
+    'DRX': 'N.O.V.A.',
+    'SummonTrait': 'Shepherd',
+    'Astronaut': 'Meeple',
+    'PsyOps': 'Psionic',
+    'ADMIN': 'Arbiter',
+    'AnimaSquad': 'Anima'
+  };
+  myStatsList.forEach(p => {
+    if (p.traits) {
+      p.traits.forEach(t => {
+        if (t.tier_current > 0) {
+          if (currentSetPrefix && !t.name.startsWith(currentSetPrefix)) return;
+          let cleanName = t.name.includes('_') ? t.name.substring(t.name.indexOf('_') + 1) : t.name;
+          if (cleanName.startsWith('Stargazer_')) cleanName = 'Stargazer';
+          cleanName = nameMap[cleanName] || cleanName;
+          if (ignoreTerms.some(term => cleanName.includes(term))) return;
+          traitCounts[cleanName] = (traitCounts[cleanName] || 0) + 1;
+        }
+      });
+    }
+  });
+
+  const sortedTraits = Object.entries(traitCounts).sort((a, b) => b[1] - a[1]);
+  const topTraitCount = sortedTraits.length > 0 ? sortedTraits[0][1] : 0;
+  const traitForcedRatio = placements.length > 0 ? (topTraitCount / placements.length) : 0;
+
+  let playstyle = "Mystery";
+  if (placements.length > 0) {
+    if (traitForcedRatio >= 0.7) playstyle = "Hard Forcer 🤖";
+    else if (traitForcedRatio >= 0.5) playstyle = "Two-Trick 🎭";
+    else if (traitForcedRatio <= 0.3) playstyle = "Mr. Flexible 🤸‍♂️";
+    else playstyle = "Average Joe 🤷‍♂️";
+  }
+
+  if (entry.rankedSum) {
+    totalGames = entry.rankedSum.wins + entry.rankedSum.losses;
+    top4Rate = totalGames > 0 ? (entry.rankedSum.wins / totalGames) * 100 : 0;
+  }
+
+  return {
+    matchHistory,
+    myStatsList,
+    placements,
+    avgPlacement,
+    top4Rate,
+    winRate,
+    playstyle,
+    sortedTraits,
+    games: totalGames,
+    rankScore: entry.rankScore,
+    displayRank: entry.displayRank,
+    displayLP: entry.displayLP,
+  };
 }
 
 export default function TFTStatsPage() {
@@ -59,6 +295,8 @@ export default function TFTStatsPage() {
   const [searchInput, setSearchInput] = useState('');
   const [selectedRegion, setSelectedRegion] = useState('na');
   const [expandedProfiles, setExpandedProfiles] = useState<Record<string, boolean>>({});
+  const [expandedCompGroups, setExpandedCompGroups] = useState<Record<string, boolean>>({});
+  const [selectedGroupViews, setSelectedGroupViews] = useState<Record<string, string>>({});
   const [activityBucket, setActivityBucket] = useState<'day' | 'week' | 'month'>('day');
   const [isSquad, setIsSquad] = useState(false);
   const [mounted, setMounted] = useState(false);
@@ -101,7 +339,12 @@ export default function TFTStatsPage() {
         } else if (response.status === 404) {
           errorMessage = 'Player not found. Please check the Riot ID and tag line.';
         } else if (response.status === 429) {
-          errorMessage = 'Riot API rate limit exceeded. Please try again in a few moments.';
+          let retrySuffix = '';
+          try {
+            const errJson = await (response as Response).json();
+            if (errJson?.retryAfter) retrySuffix = ` (retry in ~${errJson.retryAfter}s)`;
+          } catch {}
+          errorMessage = `Riot API rate limit exceeded${retrySuffix}. Please try again in a few moments.`;
         }
         throw new Error(errorMessage);
       }
@@ -142,13 +385,9 @@ export default function TFTStatsPage() {
     setIsSquad(squadMode);
 
     async function loadDefaultPlayers() {
-      const defaultPlayers = squadMode ? [
-        { name: 'Hyun', tag: 'JUNG', region: 'na' },
-        { name: 'yunjin', tag: 'downb', region: 'na' },
-        { name: 'lenate', tag: 'na2', region: 'na' }
-      ] : [
-        { name: 'Hyun', tag: 'JUNG', region: 'na' }
-      ];
+      const defaultPlayers = squadMode
+        ? SQUAD_GROUPS.flatMap(g => g.accounts)
+        : SQUAD_GROUPS[0].accounts;
 
       for (const player of defaultPlayers) {
         await fetchProfile(player.name, player.tag, player.region);
@@ -175,110 +414,76 @@ export default function TFTStatsPage() {
     setExpandedProfiles(prev => ({ ...prev, [puuid]: !prev[puuid] }));
   };
 
-  // Calculate aggregated stats for the comparison graph
-  const comparisonStats = profiles.map(profile => {
-    const allMatchHistory = profile.matchHistory || [];
-    const currentSetCoreName = allMatchHistory[0]?.info?.tft_set_core_name;
-    const matchHistory = currentSetCoreName 
-      ? allMatchHistory.filter(m => m.info?.tft_set_core_name === currentSetCoreName)
-      : allMatchHistory;
+  const toggleCompGroup = (groupId: string) => {
+    setExpandedCompGroups(prev => ({ ...prev, [groupId]: !prev[groupId] }));
+  };
 
-    const myStatsList: TFTParticipant[] = [];
-    matchHistory.forEach(match => {
-      const p = match.info?.participants?.find(p => p.puuid === profile.account?.puuid);
-      if (p) myStatsList.push(p);
-    });
+  // Group linked accounts (e.g. rchow399#7432 + randymountainpig#na1) into a single combined entry
+  const displayEntries: DisplayEntry[] = [];
+  const groupedBuckets = new Map<string, { group: SquadGroup; accounts: TFTProfileData[] }>();
 
-    const placements = myStatsList.map(p => p.placement);
-    const avgPlacement = placements.length ? (placements.reduce((a, b) => a + b, 0) / placements.length) : 0;
-    const top4Count = placements.filter(p => p <= 4).length;
-    let top4Rate = placements.length ? (top4Count / placements.length) * 100 : 0;
-    let totalGames = placements.length;
-
-    // Win rate (1st places in recent matches)
-    const winCount = placements.filter(p => p === 1).length;
-    const winRate = placements.length ? (winCount / placements.length) * 100 : 0;
-
-    // Playstyle (based on recent matches)
-    const currentSetPrefix = myStatsList.length > 0 && myStatsList[0].traits?.length > 0 
-      ? myStatsList[0].traits.find(t => t.name.includes('_'))?.name.split('_')[0] 
-      : null;
-
-    const traitCounts: Record<string, number> = {};
-    const ignoreTerms = ['Trait', 'Tank', 'Unique', 'Boss', 'Undetermined', 'Teamup'];
-    const nameMap: Record<string, string> = { 
-      'DRX': 'N.O.V.A.', 
-      'SummonTrait': 'Shepherd',
-      'Astronaut': 'Meeple',
-      'PsyOps': 'Psionic',
-      'ADMIN': 'Arbiter',
-      'AnimaSquad': 'Anima'
-    };
-    myStatsList.forEach(p => {
-      if (p.traits) {
-        p.traits.forEach(t => {
-          if (t.tier_current > 0) {
-            if (currentSetPrefix && !t.name.startsWith(currentSetPrefix)) return;
-            let cleanName = t.name.includes('_') ? t.name.substring(t.name.indexOf('_') + 1) : t.name;
-            if (cleanName.startsWith('Stargazer_')) cleanName = 'Stargazer';
-            cleanName = nameMap[cleanName] || cleanName;
-            if (ignoreTerms.some(term => cleanName.includes(term))) return;
-            traitCounts[cleanName] = (traitCounts[cleanName] || 0) + 1;
-          }
-        });
+  for (const profile of profiles) {
+    const group = findSquadGroup(profile);
+    if (group && group.accounts.length > 1) {
+      let bucket = groupedBuckets.get(group.id);
+      if (!bucket) {
+        bucket = { group, accounts: [] };
+        groupedBuckets.set(group.id, bucket);
+        // Reserve position in displayEntries; populate after collecting all loaded accounts
+        displayEntries.push(null as any);
       }
-    });
-
-    const sortedTraits = Object.entries(traitCounts).sort((a, b) => b[1] - a[1]);
-    const topTraitCount = sortedTraits.length > 0 ? sortedTraits[0][1] : 0;
-    const traitForcedRatio = placements.length > 0 ? (topTraitCount / placements.length) : 0;
-    
-    let playstyle = "Mystery";
-    if (placements.length > 0) {
-      if (traitForcedRatio >= 0.7) playstyle = "Hard Forcer 🤖";
-      else if (traitForcedRatio >= 0.5) playstyle = "Two-Trick 🎭";
-      else if (traitForcedRatio <= 0.3) playstyle = "Mr. Flexible 🤸‍♂️";
-      else playstyle = "Average Joe 🤷‍♂️";
+      bucket.accounts.push(profile);
+    } else {
+      displayEntries.push(
+        buildDisplayEntry(profile.account.puuid, profile.account.gameName, [profile], false)
+      );
     }
+  }
 
-    // Extract Ranked Data
-    const rankedList = Array.isArray(profile.ranked) ? profile.ranked : [];
-    const rankedData = rankedList.find(r => r.queueType === 'RANKED_TFT') || null;
-
-    // Weight tiers and ranks to calculate a sorting score
-    const tierValues: Record<string, number> = {
-      CHALLENGER: 90000, GRANDMASTER: 80000, MASTER: 70000,
-      DIAMOND: 60000, EMERALD: 50000, PLATINUM: 40000,
-      GOLD: 30000, SILVER: 20000, BRONZE: 10000, IRON: 0
-    };
-    const rankValues: Record<string, number> = { 'I': 3000, 'II': 2000, 'III': 1000, 'IV': 0 };
-
-    let rankScore = -10000;
-    let displayRank = 'Unranked';
-    let displayLP = 0;
-
-    if (rankedData) {
-      rankScore = (tierValues[rankedData.tier] || 0) + (rankValues[rankedData.rank] || 0) + rankedData.leaguePoints;
-      displayRank = ['CHALLENGER', 'GRANDMASTER', 'MASTER'].includes(rankedData.tier) ? rankedData.tier : `${rankedData.tier} ${rankedData.rank}`;
-      displayLP = rankedData.leaguePoints;
-      // Override recent match games/top4 rate with true seasonal ranked data
-      totalGames = rankedData.wins + rankedData.losses;
-      top4Rate = totalGames > 0 ? (rankedData.wins / totalGames) * 100 : 0;
+  // Fill reserved slots for multi-account groups
+  const bucketList = Array.from(groupedBuckets.values());
+  let bucketIdx = 0;
+  for (let i = 0; i < displayEntries.length; i++) {
+    if (displayEntries[i] === null) {
+      const { group, accounts } = bucketList[bucketIdx++];
+      displayEntries[i] = buildDisplayEntry(
+        `group_${group.id}`,
+        accounts.length > 1 ? group.label : accounts[0].account.gameName,
+        accounts,
+        accounts.length > 1
+      );
     }
+  }
 
-    return {
-      name: profile.account.gameName,
-      icon: profile.summoner.profileIconId,
-      avgPlacement,
-      top4Rate,
-      winRate,
-      playstyle,
-      games: totalGames,
-      rankScore,
-      displayRank,
-      displayLP
-    };
-  }).filter(s => s.games > 0).sort((a, b) => b.rankScore - a.rankScore); // Sort by highest rank score
+  // Calculate aggregated stats for the comparison graph
+  const comparisonStats = displayEntries
+    .map(entry => {
+      const stats = computeEntryStats(entry);
+      const individualRows = entry.isGroup
+        ? entry.groupAccounts.map(acc => {
+            const subEntry = buildDisplayEntry(acc.account.puuid, `${acc.account.gameName}#${acc.account.tagLine}`, [acc], false);
+            const subStats = computeEntryStats(subEntry);
+            return {
+              id: subEntry.id,
+              name: `${acc.account.gameName}#${acc.account.tagLine}`,
+              icon: acc.summoner.profileIconId,
+              ...subStats,
+            };
+          }).sort((a, b) => b.rankScore - a.rankScore)
+        : [];
+
+      return {
+        id: entry.id,
+        name: entry.displayName,
+        isGroup: entry.isGroup,
+        accountCount: entry.groupAccounts.length,
+        icon: entry.primaryProfile.summoner.profileIconId,
+        individualRows,
+        ...stats,
+      };
+    })
+    .filter(s => s.games > 0)
+    .sort((a, b) => b.rankScore - a.rankScore); // Sort by highest rank score
 
   return (
     <div className="min-h-screen bg-gray-50 py-8 px-4 sm:px-6 lg:px-8 font-sans">
@@ -296,7 +501,7 @@ export default function TFTStatsPage() {
                   onClick={() => window.location.href = isSquad ? "/tft" : "/tft?squad=all"}
                   className="text-xs px-3 py-1.5 bg-indigo-50 text-indigo-700 rounded-full hover:bg-indigo-100 border border-indigo-100 transition-all font-bold flex items-center shadow-sm whitespace-nowrap"
                 >
-                  {isSquad ? "View Solo (Hyun)" : "Compare Squad (3)"}
+                  {isSquad ? "View Solo (Hyun)" : `Compare Squad (${SQUAD_GROUPS.length})`}
                 </button>
               )}
             </div>
@@ -383,114 +588,137 @@ export default function TFTStatsPage() {
                     <div className="col-span-1 text-center">Games</div>
                   </div>
 
-                  {comparisonStats.map((stat, idx) => (
-                    <div key={stat.name} className="grid grid-cols-12 gap-4 items-center bg-gray-50 p-3 rounded-xl border border-gray-100 transition-colors hover:bg-gray-100">
-                      <div className="col-span-3 flex items-center gap-3">
-                        <span className="font-bold text-gray-400 w-4 text-sm shrink-0">{idx + 1}.</span>
-                        <img src={`https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/profile-icons/${stat.icon}.jpg`} onError={(e) => (e.currentTarget.src = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/profile-icons/29.jpg")} className="w-8 h-8 rounded-full border border-gray-300 shadow-sm shrink-0" alt="icon" />
-                        <div className="flex flex-col min-w-0">
-                          <span className="font-bold text-gray-800 truncate text-sm">{stat.name}</span>
-                          <span className="text-[10px] text-indigo-500 font-bold truncate" title={stat.playstyle}>{stat.playstyle}</span>
+                  {comparisonStats.map((stat, idx) => {
+                    const isExpanded = !!expandedCompGroups[stat.id];
+                    return (
+                      <React.Fragment key={stat.id}>
+                        <div
+                          onClick={stat.isGroup ? () => toggleCompGroup(stat.id) : undefined}
+                          className={`grid grid-cols-12 gap-4 items-center bg-gray-50 p-3 rounded-xl border border-gray-100 transition-colors hover:bg-gray-100 ${stat.isGroup ? 'cursor-pointer' : ''}`}
+                        >
+                          <div className="col-span-3 flex items-center gap-3">
+                            <span className="font-bold text-gray-400 w-4 text-sm shrink-0">{idx + 1}.</span>
+                            <img src={`https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/profile-icons/${stat.icon}.jpg`} onError={(e) => (e.currentTarget.src = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/profile-icons/29.jpg")} className="w-8 h-8 rounded-full border border-gray-300 shadow-sm shrink-0" alt="icon" />
+                            <div className="flex flex-col min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-bold text-gray-800 truncate text-sm">{stat.name}</span>
+                                {stat.isGroup && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-100 shrink-0">
+                                    {stat.accountCount} accts
+                                    <i className={`fa ${isExpanded ? 'fa-chevron-up' : 'fa-chevron-down'} text-[8px]`}></i>
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[10px] text-indigo-500 font-bold truncate" title={stat.playstyle}>{stat.playstyle}</span>
+                            </div>
+                          </div>
+
+                          <div className="col-span-2 flex flex-col justify-center">
+                            <span className="font-extrabold text-gray-800 text-sm">{stat.displayRank}</span>
+                            <span className="text-[10px] text-gray-500 font-semibold">{stat.displayLP} LP</span>
+                          </div>
+
+                          <div className="col-span-2 flex items-center gap-3 pr-2">
+                            <span className="w-8 text-right font-extrabold text-blue-700 text-sm">{stat.avgPlacement.toFixed(2)}</span>
+                            <div className="flex-1 bg-gray-200 h-2.5 rounded-full overflow-hidden flex shadow-inner">
+                              {/* Scale: 1 is best (100% width), 8 is worst (0% width) */}
+                              <div className="bg-gradient-to-r from-blue-400 to-blue-600 h-full rounded-full transition-all duration-1000 ease-out" style={{ width: `${((8 - stat.avgPlacement) / 7) * 100}%` }}></div>
+                            </div>
+                          </div>
+
+                          <div className="col-span-2 flex items-center gap-3 pr-2">
+                            <span className="w-8 text-right font-extrabold text-yellow-600 text-sm">{stat.winRate.toFixed(0)}%</span>
+                            <div className="flex-1 bg-gray-200 h-2.5 rounded-full overflow-hidden flex shadow-inner">
+                              <div className="bg-gradient-to-r from-yellow-400 to-yellow-500 h-full rounded-full transition-all duration-1000 ease-out" style={{ width: `${stat.winRate}%` }}></div>
+                            </div>
+                          </div>
+
+                          <div className="col-span-2 flex items-center gap-3 pr-2">
+                            <span className="w-8 text-right font-extrabold text-green-600 text-sm">{stat.top4Rate.toFixed(0)}%</span>
+                            <div className="flex-1 bg-gray-200 h-2.5 rounded-full overflow-hidden flex shadow-inner">
+                              <div className="bg-gradient-to-r from-green-400 to-green-500 h-full rounded-full transition-all duration-1000 ease-out" style={{ width: `${stat.top4Rate}%` }}></div>
+                            </div>
+                          </div>
+
+                          <div className="col-span-1 flex items-center justify-center">
+                            <span className="font-extrabold text-gray-600 text-sm">{stat.games}</span>
+                          </div>
                         </div>
-                      </div>
 
-                      <div className="col-span-2 flex flex-col justify-center">
-                        <span className="font-extrabold text-gray-800 text-sm">{stat.displayRank}</span>
-                        <span className="text-[10px] text-gray-500 font-semibold">{stat.displayLP} LP</span>
-                      </div>
+                        {stat.isGroup && isExpanded && stat.individualRows.map(sub => (
+                          <div key={sub.id} className="grid grid-cols-12 gap-4 items-center bg-indigo-50/40 p-2.5 pl-8 rounded-xl border border-indigo-100/70">
+                            <div className="col-span-3 flex items-center gap-3">
+                              <span className="text-indigo-300 text-xs shrink-0">↳</span>
+                              <img src={`https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/profile-icons/${sub.icon}.jpg`} onError={(e) => (e.currentTarget.src = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/profile-icons/29.jpg")} className="w-7 h-7 rounded-full border border-indigo-200 shadow-sm shrink-0" alt="icon" />
+                              <div className="flex flex-col min-w-0">
+                                <span className="font-semibold text-gray-700 truncate text-xs">{sub.name}</span>
+                                <span className="text-[10px] text-indigo-400 font-semibold truncate" title={sub.playstyle}>{sub.playstyle}</span>
+                              </div>
+                            </div>
 
-                      <div className="col-span-2 flex items-center gap-3 pr-2">
-                        <span className="w-8 text-right font-extrabold text-blue-700 text-sm">{stat.avgPlacement.toFixed(2)}</span>
-                        <div className="flex-1 bg-gray-200 h-2.5 rounded-full overflow-hidden flex shadow-inner">
-                          {/* Scale: 1 is best (100% width), 8 is worst (0% width) */}
-                          <div className="bg-gradient-to-r from-blue-400 to-blue-600 h-full rounded-full transition-all duration-1000 ease-out" style={{ width: `${((8 - stat.avgPlacement) / 7) * 100}%` }}></div>
-                        </div>
-                      </div>
+                            <div className="col-span-2 flex flex-col justify-center">
+                              <span className="font-bold text-gray-700 text-xs">{sub.displayRank}</span>
+                              <span className="text-[10px] text-gray-500 font-medium">{sub.displayLP} LP</span>
+                            </div>
 
-                      <div className="col-span-2 flex items-center gap-3 pr-2">
-                        <span className="w-8 text-right font-extrabold text-yellow-600 text-sm">{stat.winRate.toFixed(0)}%</span>
-                        <div className="flex-1 bg-gray-200 h-2.5 rounded-full overflow-hidden flex shadow-inner">
-                          <div className="bg-gradient-to-r from-yellow-400 to-yellow-500 h-full rounded-full transition-all duration-1000 ease-out" style={{ width: `${stat.winRate}%` }}></div>
-                        </div>
-                      </div>
+                            <div className="col-span-2 flex items-center gap-3 pr-2">
+                              <span className="w-8 text-right font-bold text-blue-600 text-xs">{sub.avgPlacement.toFixed(2)}</span>
+                              <div className="flex-1 bg-gray-200 h-2 rounded-full overflow-hidden flex shadow-inner">
+                                <div className="bg-blue-400 h-full rounded-full" style={{ width: `${((8 - sub.avgPlacement) / 7) * 100}%` }}></div>
+                              </div>
+                            </div>
 
-                      <div className="col-span-2 flex items-center gap-3 pr-2">
-                        <span className="w-8 text-right font-extrabold text-green-600 text-sm">{stat.top4Rate.toFixed(0)}%</span>
-                        <div className="flex-1 bg-gray-200 h-2.5 rounded-full overflow-hidden flex shadow-inner">
-                          <div className="bg-gradient-to-r from-green-400 to-green-500 h-full rounded-full transition-all duration-1000 ease-out" style={{ width: `${stat.top4Rate}%` }}></div>
-                        </div>
-                      </div>
+                            <div className="col-span-2 flex items-center gap-3 pr-2">
+                              <span className="w-8 text-right font-bold text-yellow-600 text-xs">{sub.winRate.toFixed(0)}%</span>
+                              <div className="flex-1 bg-gray-200 h-2 rounded-full overflow-hidden flex shadow-inner">
+                                <div className="bg-yellow-400 h-full rounded-full" style={{ width: `${sub.winRate}%` }}></div>
+                              </div>
+                            </div>
 
-                      <div className="col-span-1 flex items-center justify-center">
-                        <span className="font-extrabold text-gray-600 text-sm">{stat.games}</span>
-                      </div>
-                    </div>
-                  ))}
+                            <div className="col-span-2 flex items-center gap-3 pr-2">
+                              <span className="w-8 text-right font-bold text-green-600 text-xs">{sub.top4Rate.toFixed(0)}%</span>
+                              <div className="flex-1 bg-gray-200 h-2 rounded-full overflow-hidden flex shadow-inner">
+                                <div className="bg-green-400 h-full rounded-full" style={{ width: `${sub.top4Rate}%` }}></div>
+                              </div>
+                            </div>
+
+                            <div className="col-span-1 flex items-center justify-center">
+                              <span className="font-bold text-gray-500 text-xs">{sub.games}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </React.Fragment>
+                    );
+                  })}
                 </div>
               </div>
             </div>
           )}
 
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-8 xl:gap-10">
-            {profiles.map((data, index) => {
+            {displayEntries.map((groupEntry) => {
+              const selectedView = groupEntry.isGroup ? (selectedGroupViews[groupEntry.id] || 'combined') : 'combined';
+              const activeAccount = groupEntry.isGroup && selectedView !== 'combined'
+                ? groupEntry.groupAccounts.find(a => a.account.puuid === selectedView)
+                : null;
+              const entry = activeAccount
+                ? buildDisplayEntry(activeAccount.account.puuid, activeAccount.account.gameName, [activeAccount], false)
+                : groupEntry;
+              const data = entry.primaryProfile;
+              const isShowingCombined = entry.isGroup;
 
-              // Calculate Analytics for this specific profile
-              const allMatchHistory = data.matchHistory || [];
-              const currentSetCoreName = allMatchHistory[0]?.info?.tft_set_core_name;
-              const matchHistory = currentSetCoreName 
-                ? allMatchHistory.filter(m => m.info?.tft_set_core_name === currentSetCoreName)
-                : allMatchHistory;
-
-              const myStatsList: TFTParticipant[] = [];
-
-              matchHistory.forEach(match => {
-                const p = match.info?.participants?.find(p => p.puuid === data.account?.puuid);
-                if (p) myStatsList.push(p);
-              });
-
-              const myPlacements = myStatsList.map(p => p.placement);
-              const avgPlacement = myPlacements.length ? (myPlacements.reduce((a, b) => a + b, 0) / myPlacements.length).toFixed(2) : 'N/A';
+              // Calculate Analytics for this specific card view (combined or selected individual account)
+              const computed = computeEntryStats(entry);
+              const { matchHistory, myStatsList, placements: myPlacements, sortedTraits } = computed;
+              const avgPlacement = myPlacements.length ? computed.avgPlacement.toFixed(2) : 'N/A';
 
               const sortedPlacements = [...myPlacements].sort((a, b) => a - b);
-              const highPlacement = sortedPlacements[0] || 'N/A';
-              const lowPlacement = sortedPlacements[sortedPlacements.length - 1] || 'N/A';
-
               const medianPlacement = myPlacements.length
                 ? (myPlacements.length % 2 === 0
                   ? (sortedPlacements[myPlacements.length / 2 - 1] + sortedPlacements[myPlacements.length / 2]) / 2
                   : sortedPlacements[Math.floor(myPlacements.length / 2)])
                 : 'N/A';
 
-              const currentSetPrefix = myStatsList.length > 0 && myStatsList[0].traits?.length > 0 
-                ? myStatsList[0].traits.find(t => t.name.includes('_'))?.name.split('_')[0] 
-                : null;
-
-              const traitCounts: Record<string, number> = {};
-              const ignoreTerms = ['Trait', 'Tank', 'Unique', 'Boss', 'Undetermined', 'Teamup'];
-              const nameMap: Record<string, string> = { 
-                'DRX': 'N.O.V.A.', 
-                'SummonTrait': 'Shepherd',
-                'Astronaut': 'Meeple',
-                'PsyOps': 'Psionic',
-                'ADMIN': 'Arbiter',
-                'AnimaSquad': 'Anima'
-              };
-              myStatsList.forEach(p => {
-                if (p.traits) {
-                  p.traits.forEach(t => {
-                    if (t.tier_current > 0) {
-                      if (currentSetPrefix && !t.name.startsWith(currentSetPrefix)) return;
-                      let cleanName = t.name.includes('_') ? t.name.substring(t.name.indexOf('_') + 1) : t.name;
-                      if (cleanName.startsWith('Stargazer_')) cleanName = 'Stargazer';
-                      cleanName = nameMap[cleanName] || cleanName;
-                      if (ignoreTerms.some(term => cleanName.includes(term))) return;
-                      traitCounts[cleanName] = (traitCounts[cleanName] || 0) + 1;
-                    }
-                  });
-                }
-              });
-
-              const sortedTraits = Object.entries(traitCounts).sort((a, b) => b[1] - a[1]);
               const topTraits = sortedTraits.slice(0, 3);
 
               let oneCost3Stars = 0;
@@ -513,9 +741,9 @@ export default function TFTStatsPage() {
                 }
               });
 
-              const rankedList = Array.isArray(data.ranked) ? data.ranked : [];
-              const rankedData = rankedList.find(r => r.queueType === 'RANKED_TFT') || null;
-              const trueTotalGames = rankedData ? (rankedData.wins + rankedData.losses) : myPlacements.length;
+              const trueTotalGames = entry.rankedSum
+                ? (entry.rankedSum.wins + entry.rankedSum.losses)
+                : myPlacements.length;
 
               // Activity Graph Data (games per day over the available match history)
               const activityMap: Record<string, number> = {};
@@ -564,18 +792,29 @@ export default function TFTStatsPage() {
                 originalPlacement: Number(p)
               }));
 
+              const refreshActiveView = async () => {
+                for (const acc of entry.groupAccounts) {
+                  await fetchProfile(acc.account.gameName, acc.account.tagLine, acc.region, true);
+                }
+              };
+
+              const removeActiveView = () => {
+                const puuidsToRemove = entry.puuids;
+                setProfiles(prev => prev.filter(p => !puuidsToRemove.has(p.account?.puuid)));
+              };
+
               return (
-                <div key={data.account.puuid} className="bg-gray-50 border border-gray-200 p-6 rounded-2xl shadow-sm relative">
+                <div key={groupEntry.id} className="bg-gray-50 border border-gray-200 p-6 rounded-2xl shadow-sm relative">
                   <div className="absolute top-4 right-4 flex gap-3">
                     <button
-                      onClick={() => fetchProfile(data.account.gameName, data.account.tagLine, data.region, true)}
+                      onClick={refreshActiveView}
                       className="text-gray-400 hover:text-blue-500 transition-colors"
-                      title="Force Refresh Data"
+                      title={isShowingCombined ? 'Force Refresh All Linked Accounts' : 'Force Refresh Data'}
                     >
                       <i className={`fa fa-refresh text-xl ${loading ? 'animate-spin cursor-not-allowed' : ''}`}></i>
                     </button>
                     <button
-                      onClick={() => setProfiles(prev => prev.filter((_, i) => i !== index))}
+                      onClick={removeActiveView}
                       className="text-gray-400 hover:text-red-500 transition-colors"
                       title="Remove Profile"
                     >
@@ -584,7 +823,7 @@ export default function TFTStatsPage() {
                   </div>
 
                   {/* Profile Header Card */}
-                  <div className="flex flex-col sm:flex-row items-center gap-6 mb-6">
+                  <div className="flex flex-col sm:flex-row items-center gap-6 mb-6 pr-14">
                     <img
                       src={`https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/profile-icons/${data.summoner.profileIconId}.jpg`}
                       alt="Profile Icon"
@@ -593,11 +832,39 @@ export default function TFTStatsPage() {
                     />
                     <div className="text-center sm:text-left">
                       <h2 className="text-2xl font-bold text-gray-900 tracking-tight">
-                        {data.account.gameName} <span className="text-gray-400 font-medium text-lg">#{data.account.tagLine}</span>
+                        {entry.displayName}{' '}
+                        <span className="text-gray-400 font-medium text-lg">{entry.subtitle}</span>
                       </h2>
                       <p className="text-xs text-gray-500 font-medium uppercase tracking-widest mt-1">
-                        Level {data.summoner.summonerLevel}
+                        {isShowingCombined
+                          ? `Best Rank: ${entry.displayRank} (${entry.displayLP} LP)`
+                          : `Level ${data.summoner.summonerLevel}`}
                       </p>
+                      {groupEntry.isGroup && (
+                        <div className="mt-2.5 flex items-center justify-center sm:justify-start gap-2">
+                          <label htmlFor={`view-${groupEntry.id}`} className="text-[10px] font-bold text-gray-500 uppercase tracking-wider">
+                            View:
+                          </label>
+                          <select
+                            id={`view-${groupEntry.id}`}
+                            value={selectedView}
+                            onChange={(e) => setSelectedGroupViews(prev => ({ ...prev, [groupEntry.id]: e.target.value }))}
+                            className="bg-white border border-indigo-200 text-indigo-800 text-xs font-bold rounded-lg px-2.5 py-1 shadow-sm focus:ring-2 focus:ring-indigo-400 focus:border-indigo-400 outline-none cursor-pointer"
+                          >
+                            <option value="combined">Combined Total ({groupEntry.groupAccounts.length} accounts)</option>
+                            {groupEntry.groupAccounts.map(acc => (
+                              <option key={acc.account.puuid} value={acc.account.puuid}>
+                                {acc.account.gameName}#{acc.account.tagLine}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                      {entry.hasPartial && (
+                        <p className="text-[10px] text-amber-700 font-semibold mt-1.5">
+                          Loaded newest matches ({entry.totalRemainingMatches} more will fill in on next refresh after ~2 min).
+                        </p>
+                      )}
                     </div>
                   </div>
 
@@ -741,13 +1008,14 @@ export default function TFTStatsPage() {
                     </h3>
                     {matchHistory && matchHistory.length > 0 ? (
                       <div className="space-y-3">
-                        {(expandedProfiles[data.account.puuid] ? matchHistory : matchHistory.slice(0, 5)).map((match) => {
-                          const myStats = match.info?.participants?.find(p => p.puuid === data.account?.puuid);
+                        {(expandedProfiles[entry.id] ? matchHistory : matchHistory.slice(0, 5)).map((match) => {
+                          const myStats = match.info?.participants?.find(p => entry.puuids.has(p.puuid));
                           if (!myStats) return null;
 
                           const p = myStats.placement;
                           const cardColor = p === 1 ? "bg-green-50 border-green-200" : p <= 4 ? "bg-blue-50 border-blue-200" : p === 8 ? "bg-red-50 border-red-200" : "bg-gray-50 border-gray-200";
                           const placeColor = p === 1 ? "text-green-600" : p <= 4 ? "text-blue-600" : p === 8 ? "text-red-600" : "text-gray-500";
+                          const matchAccountLabel = isShowingCombined ? entry.matchAccountMap[match.metadata.match_id] : null;
 
                           return (
                             <div key={match.metadata.match_id} className={`p-3 rounded-lg border flex flex-col sm:flex-row gap-4 items-start sm:items-center ${cardColor}`}>
@@ -756,9 +1024,15 @@ export default function TFTStatsPage() {
                                 <p className={`text-2xl font-extrabold ${placeColor}`}>#{myStats.placement}</p>
                               </div>
                               <div className="flex-1">
-                                <p className="text-xs font-bold text-gray-700 mb-2">
-                                  Level {myStats.level} <span className="text-gray-400 font-normal mx-1">•</span>
+                                <p className="text-xs font-bold text-gray-700 mb-2 flex flex-wrap items-center gap-1">
+                                  <span>Level {myStats.level}</span>
+                                  <span className="text-gray-400 font-normal">•</span>
                                   <span className="text-gray-500 font-normal">{new Date(match.info.game_datetime).toLocaleDateString()}</span>
+                                  {matchAccountLabel && (
+                                    <span className="ml-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-100 text-[9px] font-bold">
+                                      {matchAccountLabel}
+                                    </span>
+                                  )}
                                 </p>
                                 <div className="flex flex-wrap gap-2">
                                   {myStats.units.map((unit, idx) => {
@@ -844,10 +1118,10 @@ export default function TFTStatsPage() {
                         })}
                         {matchHistory.length > 5 && (
                           <button
-                            onClick={() => toggleExpand(data.account.puuid)}
+                            onClick={() => toggleExpand(entry.id)}
                             className="w-full mt-2 py-2 text-sm text-blue-600 font-semibold bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors border border-blue-100"
                           >
-                            {expandedProfiles[data.account.puuid] ? 'Show Less' : `Show All ${matchHistory.length} Matches`}
+                            {expandedProfiles[entry.id] ? 'Show Less' : `Show All ${matchHistory.length} Matches`}
                           </button>
                         )}
                       </div>
