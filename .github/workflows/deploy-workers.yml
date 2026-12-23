@@ -7,8 +7,6 @@ on:
     paths:
       - 'tft-proxy/**'
       - 'msi-proxy/**'
-      - 'wrangler.jsonc'
-      - 'package.json'
   workflow_dispatch:
 
 jobs:
@@ -17,7 +15,6 @@ jobs:
     outputs:
       tft-proxy: ${{ steps.filter.outputs.tft-proxy }}
       msi-proxy: ${{ steps.filter.outputs.msi-proxy }}
-      portfolio: ${{ steps.filter.outputs.portfolio }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -30,9 +27,6 @@ jobs:
               - 'tft-proxy/**'
             msi-proxy:
               - 'msi-proxy/**'
-            portfolio:
-              - 'app/**'
-              - 'wrangler.jsonc'
 
   deploy-tft-proxy:
     needs: changes
@@ -62,24 +56,3 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           workingDirectory: 'msi-proxy'
           command: deploy --config wrangler.toml
-
-  deploy-portfolio:
-    needs: changes
-    if: needs.changes.outputs.portfolio == 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    name: Deploy Portfolio (OpenNext)
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'npm'
-      - name: Install dependencies
-        run: npm ci
-      - name: Build and Deploy
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          # The package.json 'deploy' script handles the opennextjs-cloudflare build
-          command: run deploy
