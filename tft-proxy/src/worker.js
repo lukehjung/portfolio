@@ -1,6 +1,16 @@
+import {
+  RANKED_TFT_QUEUE_ID,
+  appendSnapshotToKv,
+  buildMatchLog,
+  extractRankedTft,
+  loadSnapshotsFromKv,
+  normalizeRankInput,
+} from "./rankTracker.js";
+
 export default {
-  // v2.2.0 - Multi-region support with 2-minute sustained rate-limit protection,
-  // shared KV TTL caching, Retry-After handling, and capped incremental match fetching
+  // v2.3.0 - Multi-region support with 2-minute sustained rate-limit protection,
+  // shared KV TTL caching, Retry-After handling, capped incremental match fetching,
+  // and Phase 2 Rank Tracking Service (KV snapshots + retroactive MatchLog simulation)
   async fetch(request, env, ctx) {
     const PROFILE_TTL_MS = 30 * 60 * 1000; // 30 minutes
     const PARTIAL_TTL_MS = 2 * 60 * 1000; // 2 minutes when capped or rate-limited
@@ -10,7 +20,7 @@ export default {
 
     const CORS_HEADERS = {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
     };
 
@@ -71,6 +81,319 @@ export default {
         }
       }
       return new Response(JSON.stringify(body), { status, headers: respHeaders });
+    }
+
+    // Shared cache-first match hydrator used by both /profile and /rank-track
+    async function hydrateMatchesByIds(matchIds, routing, headers, options = {}) {
+      const {
+        knownMatches = new Map(),
+        fetchMissing = true,
+        maxNewMatches = MAX_NEW_MATCHES_PER_REQUEST,
+      } = options;
+
+      const matches = [];
+      const missingIds = [];
+      const idsNeedingKvLookup = [];
+      const seenIds = new Set();
+
+      for (const id of matchIds) {
+        if (!id || seenIds.has(id)) continue;
+        seenIds.add(id);
+        if (knownMatches.has(id)) {
+          matches.push(knownMatches.get(id));
+        } else {
+          idsNeedingKvLookup.push(id);
+        }
+      }
+
+      if (idsNeedingKvLookup.length > 0) {
+        const kvResults = await Promise.all(
+          idsNeedingKvLookup.map(async (id) => {
+            if (!env.TFT_CACHE) return { id, data: null };
+            try {
+              const cached = await env.TFT_CACHE.get(`match_${id}`);
+              return { id, data: cached ? JSON.parse(cached) : null };
+            } catch (e) {
+              return { id, data: null };
+            }
+          })
+        );
+
+        for (const result of kvResults) {
+          if (result.data) {
+            matches.push(result.data);
+          } else {
+            missingIds.push(result.id);
+          }
+        }
+      }
+
+      let rateLimited = false;
+      let rateLimitRetryAfterMs = 0;
+      let remainingMatches = missingIds.length;
+      const unresolvedIds = [...missingIds];
+      const logs = [];
+
+      if (fetchMissing && missingIds.length > 0 && env.RIOT_API_KEY) {
+        const idsToFetch = missingIds.slice(0, maxNewMatches);
+        remainingMatches = missingIds.length - idsToFetch.length;
+        logs.push(`Fetching ${idsToFetch.length} of ${missingIds.length} uncached matches`);
+        unresolvedIds.length = 0;
+
+        for (let i = 0; i < idsToFetch.length; i++) {
+          const id = idsToFetch[i];
+          try {
+            const res = await fetch(`https://${routing.cluster}.api.riotgames.com/tft/match/v1/matches/${id}`, { headers });
+            if (res.status === 429) {
+              const rl = getRateLimitInfo(res);
+              rateLimited = true;
+              remainingMatches = missingIds.length - i;
+              rateLimitRetryAfterMs = rl.retryAfter ? rl.retryAfter * 1000 : PARTIAL_TTL_MS;
+              unresolvedIds.push(...missingIds.slice(i));
+              logs.push(`Rate limited at match ${id} (type=${rl.rateLimitType || 'unknown'}, retryAfter=${rl.retryAfter ?? 'n/a'}, app=${rl.appCount || 'n/a'}, method=${rl.methodCount || 'n/a'})`);
+              break;
+            }
+            if (res.ok) {
+              const matchData = await res.json();
+              matches.push(matchData);
+              if (env.TFT_CACHE) {
+                ctx.waitUntil(env.TFT_CACHE.put(`match_${id}`, JSON.stringify(matchData)));
+              }
+            } else {
+              unresolvedIds.push(id);
+              logs.push(`Failed match ${id} (${res.status})`);
+            }
+          } catch (e) {
+            unresolvedIds.push(id);
+            logs.push(`Failed match ${id}`);
+          }
+
+          if (i < idsToFetch.length - 1) {
+            await new Promise((r) => setTimeout(r, MATCH_REQUEST_DELAY_MS));
+          }
+        }
+
+        if (!rateLimited && missingIds.length > idsToFetch.length) {
+          unresolvedIds.push(...missingIds.slice(idsToFetch.length));
+        }
+      }
+
+      return {
+        matches,
+        rateLimited,
+        rateLimitRetryAfterMs,
+        remainingMatches,
+        missingMatchIds: unresolvedIds,
+        logs,
+      };
+    }
+
+    // Phase 2 endpoint: GET /api/tft/rank-history/:region/:gameName/:tagLine
+    // Computes a chronological MatchLog combining KV rank snapshots ("observed")
+    // with pairwise-Elo retroactive simulation ("estimated").
+    if (request.method === "GET" && pathParts[0] === 'api' && pathParts[1] === 'tft' && pathParts[2] === 'rank-history') {
+      const region = pathParts[3];
+      const gameName = pathParts[4];
+      const tagLine = pathParts[5];
+
+      if (!region || !gameName || !tagLine) {
+        return buildErrorResponse(400, "Missing identifiers");
+      }
+
+      const regionLower = region.toLowerCase();
+      const gameNameLower = gameName.toLowerCase();
+      const tagLineLower = tagLine.toLowerCase();
+      const kvKey = `profile_${regionLower}_${gameNameLower}_${tagLineLower}`;
+
+      if (!env.TFT_CACHE) {
+        return buildErrorResponse(503, "KV cache binding unavailable");
+      }
+
+      let cachedProfile = null;
+      try {
+        const raw = await env.TFT_CACHE.get(kvKey);
+        if (raw) cachedProfile = JSON.parse(raw);
+      } catch (e) {
+        cachedProfile = null;
+      }
+
+      if (!cachedProfile || !cachedProfile.account?.puuid) {
+        return buildErrorResponse(
+          404,
+          "Player profile not cached yet. Call /api/tft/profile/:region/:gameName/:tagLine first."
+        );
+      }
+
+      const puuid = cachedProfile.account.puuid;
+      const queueParam = url.searchParams.get("queue");
+      const queueId = queueParam === "all"
+        ? "all"
+        : queueParam !== null && Number.isFinite(Number(queueParam))
+          ? Number(queueParam)
+          : RANKED_TFT_QUEUE_ID;
+
+      const setParam = url.searchParams.get("set");
+      const setNumber = setParam !== null && setParam !== "" && Number.isFinite(Number(setParam))
+        ? Number(setParam)
+        : undefined;
+
+      const limitParam = Number(url.searchParams.get("limit"));
+      const limit = Number.isFinite(limitParam) && limitParam > 0
+        ? Math.min(100, Math.floor(limitParam))
+        : 100;
+
+      const kParam = Number(url.searchParams.get("kFactor"));
+      const kFactor = Number.isFinite(kParam) && kParam > 0 ? kParam : undefined;
+
+      const startRatingParam = url.searchParams.get("startRating");
+      const startRating = startRatingParam !== null && Number.isFinite(Number(startRatingParam))
+        ? Number(startRatingParam)
+        : null;
+
+      const startTierParam = url.searchParams.get("startTier");
+      const startRankOverride = startTierParam
+        ? normalizeRankInput({
+            tier: startTierParam,
+            division: url.searchParams.get("startDivision") || url.searchParams.get("startRank") || "IV",
+            lp: url.searchParams.get("startLp") || 0,
+          })
+        : null;
+
+      const matchIdsParam = url.searchParams.get("matchIds");
+      let matchesSource = Array.isArray(cachedProfile.matchHistory) ? cachedProfile.matchHistory : [];
+      let missingMatchIds = [];
+
+      if (matchIdsParam) {
+        const requestedIds = matchIdsParam.split(",").map((s) => s.trim()).filter(Boolean);
+        const knownMatches = new Map();
+        for (const m of matchesSource) {
+          if (m?.metadata?.match_id) knownMatches.set(m.metadata.match_id, m);
+        }
+        const hydrated = await hydrateMatchesByIds(
+          requestedIds,
+          getRegionalRouting(regionLower),
+          { "X-Riot-Token": env.RIOT_API_KEY },
+          { knownMatches, fetchMissing: false }
+        );
+        matchesSource = hydrated.matches;
+        missingMatchIds = hydrated.missingMatchIds;
+      }
+
+      const currentRank = extractRankedTft(cachedProfile.ranked);
+      const snapshots = await loadSnapshotsFromKv(env.TFT_CACHE, puuid);
+
+      const report = buildMatchLog({
+        puuid,
+        matches: matchesSource,
+        snapshots,
+        startRank: startRankOverride,
+        endRank: currentRank,
+        startRating,
+        queueId,
+        setNumber,
+        kFactor,
+        limit,
+      });
+
+      return new Response(
+        JSON.stringify({
+          account: cachedProfile.account,
+          region: regionLower,
+          currentRank,
+          snapshots,
+          missingMatchIds,
+          ...report,
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            ...CORS_HEADERS,
+            "Cache-Control": "no-store",
+          },
+        }
+      );
+    }
+
+    // Phase 2 endpoint: POST /api/tft/rank-track
+    // Dedicated Rank Tracking Service accepting a batch of matchIds and optional starting/ending rank.
+    if (request.method === "POST" && pathParts[0] === 'api' && pathParts[1] === 'tft' && pathParts[2] === 'rank-track') {
+      let body;
+      try {
+        body = await request.json();
+      } catch (e) {
+        return buildErrorResponse(400, "Invalid JSON request body");
+      }
+
+      const puuid = typeof body?.puuid === "string" ? body.puuid.trim() : "";
+      const regionLower = typeof body?.region === "string" ? body.region.trim().toLowerCase() : "na";
+      const matchIds = Array.isArray(body?.matchIds)
+        ? body.matchIds.filter((id) => typeof id === "string" && id.trim().length > 0)
+        : [];
+
+      if (!puuid) {
+        return buildErrorResponse(400, "Missing required field: puuid");
+      }
+      if (matchIds.length === 0) {
+        return buildErrorResponse(400, "Missing required field: matchIds (non-empty array)");
+      }
+      if (matchIds.length > 100) {
+        return buildErrorResponse(400, "matchIds exceeds maximum batch size of 100");
+      }
+
+      const routing = getRegionalRouting(regionLower);
+      const headers = { "X-Riot-Token": env.RIOT_API_KEY };
+      const fetchMissing = body?.fetchMissing !== false;
+
+      const hydrated = await hydrateMatchesByIds(matchIds, routing, headers, {
+        fetchMissing,
+        maxNewMatches: MAX_NEW_MATCHES_PER_REQUEST,
+      });
+
+      const snapshots = await loadSnapshotsFromKv(env.TFT_CACHE, puuid);
+      const queueId = body?.queueId === "all"
+        ? "all"
+        : body?.queueId !== undefined && body?.queueId !== null && Number.isFinite(Number(body.queueId))
+          ? Number(body.queueId)
+          : RANKED_TFT_QUEUE_ID;
+      const setNumber = body?.setNumber !== undefined ? body.setNumber : undefined;
+      const kFactor = Number.isFinite(Number(body?.kFactor)) && Number(body.kFactor) > 0
+        ? Number(body.kFactor)
+        : undefined;
+
+      const report = buildMatchLog({
+        puuid,
+        matches: hydrated.matches,
+        snapshots,
+        startRank: body?.startRank || null,
+        endRank: body?.endRank || null,
+        startRating: body?.startRating ?? null,
+        opponentRatings: body?.opponentRatings && typeof body.opponentRatings === "object" ? body.opponentRatings : {},
+        queueId,
+        setNumber,
+        kFactor,
+        limit: matchIds.length,
+      });
+
+      return new Response(
+        JSON.stringify({
+          region: regionLower,
+          snapshots,
+          missingMatchIds: hydrated.missingMatchIds,
+          remainingMatches: hydrated.remainingMatches,
+          rateLimited: hydrated.rateLimited,
+          debugLogs: hydrated.logs,
+          ...report,
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            ...CORS_HEADERS,
+            "Cache-Control": "no-store",
+          },
+        }
+      );
     }
 
     if (pathParts[0] === 'api' && pathParts[1] === 'tft' && pathParts[2] === 'profile') {
@@ -271,76 +594,19 @@ export default {
             }
           }
 
-          const missingIds = [];
-          const idsNeedingKvLookup = [];
+          const hydrated = await hydrateMatchesByIds(matchIds, routing, headers, {
+            knownMatches,
+            fetchMissing: true,
+            maxNewMatches: MAX_NEW_MATCHES_PER_REQUEST,
+          });
 
-          for (const id of matchIds) {
-            if (knownMatches.has(id)) {
-              matchHistory.push(knownMatches.get(id));
-            } else {
-              idsNeedingKvLookup.push(id);
-            }
-          }
+          matchHistory = hydrated.matches;
+          rateLimited = hydrated.rateLimited;
+          rateLimitRetryAfterMs = hydrated.rateLimitRetryAfterMs;
+          remainingMatches = hydrated.remainingMatches;
 
-          // Look up remaining match IDs in KV in parallel
-          if (idsNeedingKvLookup.length > 0) {
-            const kvPromises = idsNeedingKvLookup.map(async (id) => {
-              if (!env.TFT_CACHE) return { id, data: null };
-              try {
-                const cached = await env.TFT_CACHE.get(`match_${id}`);
-                return { id, data: cached ? JSON.parse(cached) : null };
-              } catch (e) {
-                return { id, data: null };
-              }
-            });
-
-            const kvResults = await Promise.all(kvPromises);
-            for (const result of kvResults) {
-              if (result.data) {
-                matchHistory.push(result.data);
-              } else {
-                missingIds.push(result.id);
-              }
-            }
-          }
-
-          // 5. Cap uncached match fetches per request to respect the 100 req / 2 min limit
-          const idsToFetch = missingIds.slice(0, MAX_NEW_MATCHES_PER_REQUEST);
-          remainingMatches = missingIds.length - idsToFetch.length;
-
-          if (idsToFetch.length > 0) {
-            debugLog += ` | Fetching ${idsToFetch.length} of ${missingIds.length} uncached matches`;
-
-            for (let i = 0; i < idsToFetch.length; i++) {
-              const id = idsToFetch[i];
-              try {
-                const res = await fetch(`https://${routing.cluster}.api.riotgames.com/tft/match/v1/matches/${id}`, { headers });
-                if (res.status === 429) {
-                  const rl = getRateLimitInfo(res);
-                  rateLimited = true;
-                  remainingMatches = missingIds.length - i;
-                  rateLimitRetryAfterMs = rl.retryAfter ? rl.retryAfter * 1000 : PARTIAL_TTL_MS;
-                  debugLog += ` | Rate limited at match ${id} (type=${rl.rateLimitType || 'unknown'}, retryAfter=${rl.retryAfter ?? 'n/a'}, app=${rl.appCount || 'n/a'}, method=${rl.methodCount || 'n/a'})`;
-                  break; // Stop immediately so we don't extend the rate-limit window
-                }
-                if (res.ok) {
-                  const matchData = await res.json();
-                  matchHistory.push(matchData);
-                  // Cache completed matches indefinitely
-                  if (env.TFT_CACHE) {
-                    ctx.waitUntil(env.TFT_CACHE.put(`match_${id}`, JSON.stringify(matchData)));
-                  }
-                } else {
-                  debugLog += ` | Failed match ${id} (${res.status})`;
-                }
-              } catch (e) {
-                debugLog += ` | Failed match ${id}`;
-              }
-
-              if (i < idsToFetch.length - 1) {
-                await new Promise(r => setTimeout(r, MATCH_REQUEST_DELAY_MS));
-              }
-            }
+          for (const entry of hydrated.logs) {
+            debugLog += ` | ${entry}`;
           }
 
           // Sort match history by game_datetime descending
@@ -349,6 +615,12 @@ export default {
             const timeB = b.info?.game_datetime || 0;
             return timeB - timeA;
           });
+        }
+
+        // Persist an observed rank snapshot in KV when ranked state or latest match changes
+        if (env.TFT_CACHE) {
+          const latestMatchId = Array.isArray(matchIds) && matchIds.length > 0 ? matchIds[0] : null;
+          ctx.waitUntil(appendSnapshotToKv(env.TFT_CACHE, puuid, leagueData, regionLower, latestMatchId));
         }
 
         const isPartial = rateLimited || remainingMatches > 0;

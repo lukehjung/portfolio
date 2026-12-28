@@ -3,6 +3,13 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, BarChart, Bar, Cell } from 'recharts';
 import { sampleData } from './sampleData';
+import RankProgressionPanel from './RankProgressionPanel';
+import {
+  RankHistoryReport,
+  RankState,
+  normalizeRankState,
+  simulateLocalMatchLog,
+} from './rankTracker';
 
 interface TFTRankedStat {
   queueType: string;
@@ -37,6 +44,7 @@ interface TFTMatch {
   metadata: { match_id: string };
   info: {
     game_datetime: number;
+    queue_id?: number;
     participants: TFTParticipant[];
     tft_set_core_name?: string;
     tft_set_number?: number;
@@ -298,9 +306,75 @@ export default function TFTStatsPage() {
   const [expandedCompGroups, setExpandedCompGroups] = useState<Record<string, boolean>>({});
   const [selectedGroupViews, setSelectedGroupViews] = useState<Record<string, string>>({});
   const [activityBucket, setActivityBucket] = useState<'day' | 'week' | 'month'>('day');
+  const [rankHistories, setRankHistories] = useState<Record<string, RankHistoryReport>>({});
+  const [simulatingPuuids, setSimulatingPuuids] = useState<Record<string, boolean>>({});
   const [isSquad, setIsSquad] = useState(false);
   const [mounted, setMounted] = useState(false);
   const initialized = useRef(false);
+
+  async function loadRankHistory(profile: TFTProfileData, startRankOverride: RankState | null = null) {
+    const puuid = profile.account?.puuid;
+    if (!puuid) return;
+
+    const currentRankedEntry = getRankedTft(profile);
+    const endRank = normalizeRankState(currentRankedEntry);
+    const region = profile.region || 'na';
+    const gameName = profile.account.gameName;
+    const tagLine = profile.account.tagLine;
+    const fallbackMatches = profile.matchHistory || [];
+
+    if (startRankOverride) {
+      setSimulatingPuuids(prev => ({ ...prev, [puuid]: true }));
+    }
+
+    try {
+      let response: Response;
+      if (startRankOverride) {
+        const matchIds = (profile.recentMatches && profile.recentMatches.length > 0
+          ? profile.recentMatches
+          : fallbackMatches.map(m => m.metadata?.match_id).filter(Boolean)
+        ).slice(0, 100);
+
+        response = await fetch('https://tft-proxy.lukethejung.workers.dev/api/tft/rank-track', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            puuid,
+            region,
+            matchIds,
+            startRank: startRankOverride,
+            fetchMissing: false,
+          }),
+        });
+      } else {
+        response = await fetch(
+          `https://tft-proxy.lukethejung.workers.dev/api/tft/rank-history/${region}/${gameName}/${tagLine}`
+        );
+      }
+
+      if (response.ok) {
+        const report = (await response.json()) as RankHistoryReport;
+        if (report && Array.isArray(report.matchLog) && report.matchLog.length > 0) {
+          setRankHistories(prev => ({ ...prev, [puuid]: report }));
+          return;
+        }
+      }
+    } catch {
+      // Fall through to local estimation when offline or before worker v2.3.0 is deployed
+    } finally {
+      if (startRankOverride) {
+        setSimulatingPuuids(prev => ({ ...prev, [puuid]: false }));
+      }
+    }
+
+    const localReport = simulateLocalMatchLog({
+      puuid,
+      matches: fallbackMatches,
+      startRank: startRankOverride,
+      endRank: startRankOverride ? null : endRank,
+    });
+    setRankHistories(prev => ({ ...prev, [puuid]: localReport }));
+  }
 
   async function fetchProfile(gameName: string, tagLine: string, region: string = 'na', forceRefresh = false) {
     setLoading(true);
@@ -320,15 +394,24 @@ export default function TFTStatsPage() {
           setError(`Warning: Your Riot API Key is likely invalid or down (${response.status}). Using offline sample data for ${fallbackKey}!`);
           const fallbackProfile = (sampleData as any)[fallbackKey];
           if (fallbackProfile && fallbackProfile.account) {
+            const hydratedFallback: TFTProfileData = { ...fallbackProfile, region: 'na' };
             setProfiles(prev => {
               const existingIndex = prev.findIndex(p => p.account?.puuid === fallbackProfile.account.puuid);
               if (existingIndex >= 0) {
                 const newProfiles = [...prev];
-                newProfiles[existingIndex] = { ...fallbackProfile, region: 'na' };
+                newProfiles[existingIndex] = hydratedFallback;
                 return newProfiles;
               }
-              return [{ ...fallbackProfile, region: 'na' }, ...prev];
+              return [hydratedFallback, ...prev];
             });
+            setRankHistories(prev => ({
+              ...prev,
+              [fallbackProfile.account.puuid]: simulateLocalMatchLog({
+                puuid: fallbackProfile.account.puuid,
+                matches: hydratedFallback.matchHistory || [],
+                endRank: normalizeRankState(getRankedTft(hydratedFallback)),
+              }),
+            }));
             return;
           }
         }
@@ -367,6 +450,7 @@ export default function TFTStatsPage() {
         }
         return [json, ...prev];
       });
+      loadRankHistory(json);
     } catch (err: any) {
       console.error(err);
       setError(err.message || 'An unexpected error occurred while fetching data.');
@@ -928,6 +1012,15 @@ export default function TFTStatsPage() {
                             </ResponsiveContainer>
                           </div>
                         </div>
+                      )}
+
+                      {!isShowingCombined && rankHistories[data.account.puuid] && (
+                        <RankProgressionPanel
+                          key={data.account.puuid}
+                          report={rankHistories[data.account.puuid]}
+                          simulating={!!simulatingPuuids[data.account.puuid]}
+                          onSimulateStartRank={(startRank) => loadRankHistory(data, startRank)}
+                        />
                       )}
 
                       <div className="mt-5 border-t border-gray-100 pt-5">
