@@ -2,15 +2,206 @@ import {
   RANKED_TFT_QUEUE_ID,
   appendSnapshotToKv,
   buildMatchLog,
+  buildSnapshotFromRanked,
   extractRankedTft,
   loadSnapshotsFromKv,
   normalizeRankInput,
+  shouldAppendSnapshot,
 } from "./rankTracker.js";
 
+const DEFAULT_TRACKED_ACCOUNTS = [
+  { region: "na", gameName: "Hyun", tagLine: "JUNG" },
+  { region: "na", gameName: "yunjin", tagLine: "downb" },
+  { region: "na", gameName: "lenate", tagLine: "na2" },
+  { region: "na", gameName: "rchow399", tagLine: "7432" },
+  { region: "na", gameName: "randymountainpig", tagLine: "na1" },
+];
+
+const TRACKER_STATUS_KV_KEY = "rank_tracker_status";
+
+function getRegionalRouting(region) {
+  const regions = {
+    'na': { platform: 'na1', cluster: 'americas' },
+    'euw': { platform: 'euw1', cluster: 'europe' },
+    'eune': { platform: 'eun1', cluster: 'europe' },
+    'kr': { platform: 'kr', cluster: 'asia' },
+    'jp': { platform: 'jp1', cluster: 'asia' },
+    'br': { platform: 'br1', cluster: 'americas' },
+    'lan': { platform: 'la1', cluster: 'americas' },
+    'las': { platform: 'la2', cluster: 'americas' },
+    'oce': { platform: 'oc1', cluster: 'sea' },
+    'tr': { platform: 'tr1', cluster: 'europe' },
+    'ru': { platform: 'ru', cluster: 'europe' },
+    'ph': { platform: 'ph2', cluster: 'sea' },
+    'sg': { platform: 'sg2', cluster: 'sea' },
+    'th': { platform: 'th2', cluster: 'sea' },
+    'tw': { platform: 'tw2', cluster: 'sea' },
+    'vn': { platform: 'vn2', cluster: 'sea' }
+  };
+  return regions[String(region || 'na').toLowerCase()] || regions['na'];
+}
+
+function getTrackedAccounts(env) {
+  if (env?.TRACKED_ACCOUNTS) {
+    try {
+      const parsed = JSON.parse(env.TRACKED_ACCOUNTS);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.filter((a) => a && a.gameName && a.tagLine);
+      }
+    } catch (e) {
+      // Fall through to default squad list
+    }
+  }
+  return DEFAULT_TRACKED_ACCOUNTS;
+}
+
+async function pollTrackedAccounts(env) {
+  const startedAt = Date.now();
+  if (!env?.TFT_CACHE || !env?.RIOT_API_KEY) {
+    return { startedAt, finishedAt: Date.now(), error: "Missing TFT_CACHE or RIOT_API_KEY", results: [] };
+  }
+
+  const accounts = getTrackedAccounts(env);
+  const headers = { "X-Riot-Token": env.RIOT_API_KEY };
+  const results = [];
+
+  for (let i = 0; i < accounts.length; i++) {
+    const acc = accounts[i];
+    const regionLower = String(acc.region || "na").toLowerCase();
+    const gameNameLower = String(acc.gameName).toLowerCase();
+    const tagLineLower = String(acc.tagLine).toLowerCase();
+    const label = `${acc.gameName}#${acc.tagLine}`;
+    const routing = getRegionalRouting(regionLower);
+    const profileKey = `profile_${regionLower}_${gameNameLower}_${tagLineLower}`;
+
+    try {
+      let puuid = acc.puuid || null;
+
+      // Reuse cached puuid from profile KV to avoid an extra account-v1 call
+      if (!puuid) {
+        const rawProfile = await env.TFT_CACHE.get(profileKey);
+        if (rawProfile) {
+          const parsedProfile = JSON.parse(rawProfile);
+          puuid = parsedProfile?.account?.puuid || null;
+        }
+      }
+
+      if (!puuid) {
+        const accRes = await fetch(
+          `https://${routing.cluster}.api.riotgames.com/riot/account/v1/accounts/by-riot-id/${encodeURIComponent(acc.gameName)}/${encodeURIComponent(acc.tagLine)}`,
+          { headers }
+        );
+        if (accRes.status === 429) {
+          results.push({ account: label, region: regionLower, status: "rate_limited_account" });
+          break;
+        }
+        if (!accRes.ok) {
+          results.push({ account: label, region: regionLower, status: `account_error_${accRes.status}` });
+          continue;
+        }
+        const accData = await accRes.json();
+        puuid = accData?.puuid || null;
+      }
+
+      if (!puuid) {
+        results.push({ account: label, region: regionLower, status: "missing_puuid" });
+        continue;
+      }
+
+      const leagueRes = await fetch(
+        `https://${routing.platform}.api.riotgames.com/tft/league/v1/by-puuid/${puuid}`,
+        { headers }
+      );
+      if (leagueRes.status === 429) {
+        results.push({ account: label, region: regionLower, puuid, status: "rate_limited_league" });
+        break;
+      }
+      if (!leagueRes.ok) {
+        results.push({ account: label, region: regionLower, puuid, status: `league_error_${leagueRes.status}` });
+        continue;
+      }
+
+      const leagueData = await leagueRes.json();
+      const candidate = buildSnapshotFromRanked(leagueData, regionLower, null);
+      if (!candidate) {
+        results.push({ account: label, region: regionLower, puuid, status: "unranked" });
+        continue;
+      }
+
+      const existing = await loadSnapshotsFromKv(env.TFT_CACHE, puuid);
+      const changed = shouldAppendSnapshot(existing, candidate);
+
+      if (changed) {
+        // Fetch the newest match ID only when rank/LP/W/L actually changed
+        let latestMatchId = null;
+        try {
+          const idsRes = await fetch(
+            `https://${routing.cluster}.api.riotgames.com/tft/match/v1/matches/by-puuid/${puuid}/ids?count=1`,
+            { headers }
+          );
+          if (idsRes.ok) {
+            const ids = await idsRes.json();
+            if (Array.isArray(ids) && ids.length > 0) latestMatchId = ids[0];
+          }
+        } catch (e) {
+          // Non-fatal: snapshot window matching still works via capturedAt
+        }
+
+        const updated = await appendSnapshotToKv(env.TFT_CACHE, puuid, leagueData, regionLower, latestMatchId);
+        results.push({
+          account: label,
+          region: regionLower,
+          status: "snapshot_recorded",
+          rank: `${candidate.tier}${candidate.division ? " " + candidate.division : ""} ${candidate.lp} LP`,
+          totalGames: candidate.totalGames,
+          latestMatchId,
+          snapshotsCount: Array.isArray(updated) ? updated.length : existing.length,
+        });
+      } else {
+        results.push({
+          account: label,
+          region: regionLower,
+          status: "unchanged",
+          rank: `${candidate.tier}${candidate.division ? " " + candidate.division : ""} ${candidate.lp} LP`,
+          totalGames: candidate.totalGames,
+          snapshotsCount: existing.length,
+        });
+      }
+    } catch (e) {
+      results.push({ account: label, region: regionLower, status: "error" });
+    }
+
+    if (i < accounts.length - 1) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+
+  const summary = {
+    startedAt: new Date(startedAt).toISOString(),
+    finishedAt: new Date().toISOString(),
+    accountCount: accounts.length,
+    recordedCount: results.filter((r) => r.status === "snapshot_recorded").length,
+    results,
+  };
+
+  try {
+    await env.TFT_CACHE.put(TRACKER_STATUS_KV_KEY, JSON.stringify(summary));
+  } catch (e) {
+    // Non-fatal
+  }
+
+  return summary;
+}
+
 export default {
-  // v2.3.0 - Multi-region support with 2-minute sustained rate-limit protection,
+  // v2.4.0 - Multi-region support with 2-minute sustained rate-limit protection,
   // shared KV TTL caching, Retry-After handling, capped incremental match fetching,
-  // and Phase 2 Rank Tracking Service (KV snapshots + retroactive MatchLog simulation)
+  // Phase 2 Rank Tracking Service (KV snapshots + retroactive MatchLog simulation),
+  // and 15-minute Cron Trigger for automatic exact per-game LP snapshots
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(pollTrackedAccounts(env));
+  },
+
   async fetch(request, env, ctx) {
     const PROFILE_TTL_MS = 30 * 60 * 1000; // 30 minutes
     const PARTIAL_TTL_MS = 2 * 60 * 1000; // 2 minutes when capped or rate-limited
@@ -31,27 +222,32 @@ export default {
     const url = new URL(request.url);
     const pathParts = url.pathname.split('/').filter(Boolean);
 
-    // Helper to map user-friendly region to Riot's routing IDs
-    function getRegionalRouting(region) {
-      const regions = {
-        'na': { platform: 'na1', cluster: 'americas' },
-        'euw': { platform: 'euw1', cluster: 'europe' },
-        'eune': { platform: 'eun1', cluster: 'europe' },
-        'kr': { platform: 'kr', cluster: 'asia' },
-        'jp': { platform: 'jp1', cluster: 'asia' },
-        'br': { platform: 'br1', cluster: 'americas' },
-        'lan': { platform: 'la1', cluster: 'americas' },
-        'las': { platform: 'la2', cluster: 'americas' },
-        'oce': { platform: 'oc1', cluster: 'sea' },
-        'tr': { platform: 'tr1', cluster: 'europe' },
-        'ru': { platform: 'ru', cluster: 'europe' },
-        'ph': { platform: 'ph2', cluster: 'sea' },
-        'sg': { platform: 'sg2', cluster: 'sea' },
-        'th': { platform: 'th2', cluster: 'sea' },
-        'tw': { platform: 'tw2', cluster: 'sea' },
-        'vn': { platform: 'vn2', cluster: 'sea' }
-      };
-      return regions[region.toLowerCase()] || regions['na'];
+    // Read-only diagnostic endpoint showing last cron run and snapshot counts
+    if (request.method === "GET" && pathParts[0] === 'api' && pathParts[1] === 'tft' && pathParts[2] === 'tracker-status') {
+      let lastRun = null;
+      if (env.TFT_CACHE) {
+        try {
+          const raw = await env.TFT_CACHE.get(TRACKER_STATUS_KV_KEY);
+          if (raw) lastRun = JSON.parse(raw);
+        } catch (e) {
+          lastRun = null;
+        }
+      }
+      return new Response(
+        JSON.stringify({
+          schedule: "*/15 * * * *",
+          trackedAccounts: getTrackedAccounts(env).map((a) => `${a.gameName}#${a.tagLine} (${String(a.region || "na").toLowerCase()})`),
+          lastRun,
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            ...CORS_HEADERS,
+            "Cache-Control": "no-store",
+          },
+        }
+      );
     }
 
     function getRateLimitInfo(res) {

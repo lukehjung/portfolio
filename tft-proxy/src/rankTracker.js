@@ -332,10 +332,17 @@ export function buildObservedIntervals(snapshots, orderedEntries) {
     if (gameDiff <= 0) continue;
 
     // Match games whose completion timestamp fell between the two snapshots
-    const inWindow = orderedEntries.filter(({ match }) => {
+    let inWindow = orderedEntries.filter(({ match }) => {
       const t = Number(match.info?.game_datetime) || 0;
       return t > prev.capturedAt && t <= curr.capturedAt;
     });
+
+    // Deterministic fallback for slight clock skew when exactly one game finished
+    if (inWindow.length === 0 && gameDiff === 1 && curr.latestMatchId) {
+      inWindow = orderedEntries.filter(
+        ({ match }) => match.metadata?.match_id === curr.latestMatchId
+      );
+    }
 
     if (inWindow.length === 0) continue;
 
