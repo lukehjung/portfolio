@@ -4,56 +4,68 @@ on:
   workflow_dispatch:
 
 jobs:
-  seed-hyun-set19:
+  seed-all-set19:
     runs-on: ubuntu-latest
-    name: Merge & Upload Hyun Set 19 Snapshots
+    name: Merge & Upload Squad Set 19 Snapshots
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      KV_KEY: rank_snapshots_7OSi6DOFCpjIMMf0uI_Wa3BnxnlUqnQ1tzBwZxt0E8UUIrdbVOY7LjDIe7hjciOq2oKlPOFN1TI86w
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Fetch existing live snapshots
-        working-directory: tft-proxy
+      - name: Merge & upload snapshots for all tracked squad accounts
         run: |
-          if npx --yes wrangler@4 kv key get --config wrangler.toml --binding=TFT_CACHE --remote "$KV_KEY" > /tmp/live_snapshots.json 2>/tmp/kv_get_err.txt; then
-            echo "Fetched existing live snapshots"
-          else
-            echo "[]" > /tmp/live_snapshots.json
-            cat /tmp/kv_get_err.txt || true
-          fi
-      - name: Merge seed and live snapshots (preserving newer live games)
-        run: |
-          python3 - <<'EOF'
-          import json, pathlib
+          python3 - <<'PYEOF'
+          import json, pathlib, subprocess
 
-          seed = json.loads(pathlib.Path("tft-proxy/seeds/hyun_set19_snapshots.json").read_text())
-          try:
-              live = json.loads(pathlib.Path("/tmp/live_snapshots.json").read_text())
-              if not isinstance(live, list):
+          ACCOUNTS = [
+              ("hyun",     "tft-proxy/seeds/hyun_set19_snapshots.json",     "rank_snapshots_7OSi6DOFCpjIMMf0uI_Wa3BnxnlUqnQ1tzBwZxt0E8UUIrdbVOY7LjDIe7hjciOq2oKlPOFN1TI86w"),
+              ("lenate",   "tft-proxy/seeds/lenate_set19_snapshots.json",   "rank_snapshots_lgIdv1vvjCLmd5OB3ZlCsXxQnbEbLxcLHuMoNuKtw_RbC_8_NvkN33Aw-qSZWH10pC-2fooCDpv_qQ"),
+              ("rchow399", "tft-proxy/seeds/rchow399_set19_snapshots.json", "rank_snapshots_RP0cEQRAoexLKoY0p9bgQgwKzroqReFXEe5h2-loDzwocTQEcsnKGc-_d2cI563C3nd_VWm7aPoStw"),
+              ("yunjin",   "tft-proxy/seeds/yunjin_set19_snapshots.json",   "rank_snapshots_bcAUOBG0ibmwNM72v0OroLk6ynTiRm-7K5Simox1cyvQ_r3V0RxFhzONuzFRhdB1fg5YVzxZpFeBSg"),
+          ]
+
+          for name, seed_path, kv_key in ACCOUNTS:
+              print(f"\n=== Seeding {name} ===")
+              get_proc = subprocess.run(
+                  ["npx", "--yes", "wrangler@4", "kv", "key", "get", "--config", "wrangler.toml", "--binding=TFT_CACHE", "--remote", kv_key],
+                  cwd="tft-proxy",
+                  capture_output=True,
+                  text=True,
+              )
+              try:
+                  live = json.loads(get_proc.stdout) if get_proc.returncode == 0 else []
+                  if not isinstance(live, list):
+                      live = []
+              except Exception:
                   live = []
-          except Exception:
-              live = []
 
-          by_games = {}
-          for snap in live:
-              if isinstance(snap, dict) and isinstance(snap.get("totalGames"), int):
-                  by_games[snap["totalGames"]] = snap
-          # Seed entries (#5..#37) fill exact historical deltas; keep live entries for any newer games
-          max_seed = max((s["totalGames"] for s in seed), default=0)
-          for snap in seed:
-              g = snap.get("totalGames")
-              if isinstance(g, int):
-                  if g not in by_games or g <= max_seed:
+              seed = json.loads(pathlib.Path(seed_path).read_text())
+              by_games = {}
+              for snap in live:
+                  if isinstance(snap, dict) and isinstance(snap.get("totalGames"), int):
+                      by_games[snap["totalGames"]] = snap
+              max_seed = max((s["totalGames"] for s in seed), default=0)
+              for snap in seed:
+                  g = snap.get("totalGames")
+                  if isinstance(g, int) and (g not in by_games or g <= max_seed):
                       by_games[g] = snap
 
-          merged = [by_games[g] for g in sorted(by_games.keys())][-200:]
-          pathlib.Path("/tmp/merged_snapshots.json").write_text(json.dumps(merged))
-          print(f"Live: {len(live)} | Seed: {len(seed)} | Merged: {len(merged)} (max totalGames={merged[-1]['totalGames'] if merged else 0})")
-          EOF
-      - name: Upload merged snapshots to KV
-        working-directory: tft-proxy
-        run: |
-          npx --yes wrangler@4 kv key put --config wrangler.toml --binding=TFT_CACHE --remote "$KV_KEY" --path=/tmp/merged_snapshots.json
+              merged = [by_games[g] for g in sorted(by_games.keys())][-200:]
+              out_path = pathlib.Path(f"/tmp/merged_{name}.json")
+              out_path.write_text(json.dumps(merged))
+              print(f"Live: {len(live)} | Seed: {len(seed)} | Merged: {len(merged)} (max totalGames={merged[-1]['totalGames'] if merged else 0})")
+
+              put_proc = subprocess.run(
+                  ["npx", "--yes", "wrangler@4", "kv", "key", "put", "--config", "wrangler.toml", "--binding=TFT_CACHE", "--remote", kv_key, f"--path={out_path}"],
+                  cwd="tft-proxy",
+                  capture_output=True,
+                  text=True,
+              )
+              if put_proc.returncode != 0:
+                  print(put_proc.stdout)
+                  print(put_proc.stderr)
+                  raise SystemExit(put_proc.returncode)
+              print(f"Uploaded {name} OK")
+          PYEOF
