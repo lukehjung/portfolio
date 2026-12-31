@@ -12,22 +12,16 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 import {
-  DIVISION_ORDER,
   RankHistoryReport,
   RankState,
-  TIER_ORDER,
   formatShortRank,
-  normalizeRankState,
   totalLpToRank,
 } from './rankTracker';
 
 interface RankProgressionPanelProps {
   report: RankHistoryReport;
-  simulating?: boolean;
-  onSimulateStartRank: (startRank: RankState | null) => void;
 }
 
-const SIM_TIERS = [...TIER_ORDER, 'MASTER', 'GRANDMASTER', 'CHALLENGER'];
 const APEX_SET = new Set(['MASTER', 'GRANDMASTER', 'CHALLENGER']);
 
 function formatDelta(val: number | null, unit: string): string {
@@ -70,24 +64,17 @@ function ordinal(n: number): string {
 
 export default function RankProgressionPanel({
   report,
-  simulating = false,
-  onSimulateStartRank,
 }: RankProgressionPanelProps) {
-  const [showSimulator, setShowSimulator] = useState(false);
   const [showAllRows, setShowAllRows] = useState(false);
   const [showTable, setShowTable] = useState(true);
   const [showAllLabels, setShowAllLabels] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
-  const [simTier, setSimTier] = useState<string>(report.startingRank?.tier || 'GOLD');
-  const [simDivision, setSimDivision] = useState<string>(report.startingRank?.division || 'IV');
-  const [simLp, setSimLp] = useState<string>(String(report.startingRank?.lp ?? 0));
 
   const log = report.matchLog || [];
   if (log.length === 0) return null;
 
   const hasRankTrack = log.some((e) => e.rankAfter !== null);
   const unit = hasRankTrack ? 'LP' : 'Elo';
-  const isApex = APEX_SET.has(simTier);
 
   const chartData = log.map((entry, idx) => {
     const value = hasRankTrack ? (entry.rankAfter?.totalLp ?? entry.ratingAfter) : entry.ratingAfter;
@@ -155,18 +142,6 @@ export default function RankProgressionPanel({
   const displayRows = [...log].reverse();
   const visibleRows = showAllRows ? displayRows : displayRows.slice(0, 10);
 
-  const handleApplySimulation = (e: React.FormEvent) => {
-    e.preventDefault();
-    const startRank = normalizeRankState({
-      tier: simTier,
-      division: isApex ? '' : simDivision,
-      lp: Number(simLp) || 0,
-    });
-    if (startRank) {
-      onSimulateStartRank(startRank);
-    }
-  };
-
   // Wide scrollable container when user toggles all labels on so every game's rank fits cleanly
   const minChartWidthPx = showAllLabels ? Math.max(640, chartData.length * 56) : undefined;
 
@@ -203,13 +178,6 @@ export default function RankProgressionPanel({
           </button>
           <button
             type="button"
-            onClick={() => setShowSimulator((v) => !v)}
-            className="text-[10px] px-2 py-1 rounded-md border border-indigo-200 bg-indigo-50 text-indigo-700 font-bold hover:bg-indigo-100 transition-colors"
-          >
-            {showSimulator ? 'Hide Simulator' : 'Simulate From Rank'}
-          </button>
-          <button
-            type="button"
             onClick={() => setShowTable((v) => !v)}
             className="text-[10px] px-2 py-1 rounded-md border border-gray-200 bg-gray-50 text-gray-700 font-bold hover:bg-gray-100 transition-colors"
           >
@@ -217,70 +185,6 @@ export default function RankProgressionPanel({
           </button>
         </div>
       </div>
-
-      {/* Optional Starting Rank Simulator */}
-      {showSimulator && (
-        <form
-          onSubmit={handleApplySimulation}
-          className="mb-3 p-3 rounded-xl bg-indigo-50/50 border border-indigo-100 flex flex-wrap items-end gap-2"
-        >
-          <div className="flex flex-col">
-            <label className="text-[9px] font-bold text-indigo-800 uppercase mb-1">Start Tier</label>
-            <select
-              value={simTier}
-              onChange={(e) => setSimTier(e.target.value)}
-              className="bg-white border border-indigo-200 rounded-lg px-2 py-1 text-xs font-bold text-gray-800"
-            >
-              {SIM_TIERS.map((t) => (
-                <option key={t} value={t}>{t}</option>
-              ))}
-            </select>
-          </div>
-          {!isApex && (
-            <div className="flex flex-col">
-              <label className="text-[9px] font-bold text-indigo-800 uppercase mb-1">Div</label>
-              <select
-                value={simDivision}
-                onChange={(e) => setSimDivision(e.target.value)}
-                className="bg-white border border-indigo-200 rounded-lg px-2 py-1 text-xs font-bold text-gray-800"
-              >
-                {DIVISION_ORDER.map((d) => (
-                  <option key={d} value={d}>{d}</option>
-                ))}
-              </select>
-            </div>
-          )}
-          <div className="flex flex-col w-20">
-            <label className="text-[9px] font-bold text-indigo-800 uppercase mb-1">LP</label>
-            <input
-              type="number"
-              min={0}
-              max={isApex ? 2500 : 99}
-              value={simLp}
-              onChange={(e) => setSimLp(e.target.value)}
-              className="bg-white border border-indigo-200 rounded-lg px-2 py-1 text-xs font-bold text-gray-800"
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={simulating}
-            className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 disabled:opacity-50 transition-colors"
-          >
-            {simulating ? 'Running…' : 'Simulate'}
-          </button>
-          <button
-            type="button"
-            disabled={simulating}
-            onClick={() => onSimulateStartRank(null)}
-            className="px-2.5 py-1.5 rounded-lg bg-white border border-gray-200 text-gray-600 text-xs font-bold hover:bg-gray-50 transition-colors"
-          >
-            Reset
-          </button>
-          <p className="w-full text-[10px] text-indigo-700 mt-1">
-            Observed games use exact KV rank snapshots; unrecorded games are estimated via pairwise Elo (K={report.kFactor || 96}).
-          </p>
-        </form>
-      )}
 
       {/* Summary Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3 text-center">

@@ -6,7 +6,6 @@ import { sampleData } from './sampleData';
 import RankProgressionPanel from './RankProgressionPanel';
 import {
   RankHistoryReport,
-  RankState,
   normalizeRankState,
   simulateLocalMatchLog,
 } from './rankTracker';
@@ -307,12 +306,11 @@ export default function TFTStatsPage() {
   const [selectedGroupViews, setSelectedGroupViews] = useState<Record<string, string>>({});
   const [activityBucket, setActivityBucket] = useState<'day' | 'week' | 'month'>('day');
   const [rankHistories, setRankHistories] = useState<Record<string, RankHistoryReport>>({});
-  const [simulatingPuuids, setSimulatingPuuids] = useState<Record<string, boolean>>({});
   const [isSquad, setIsSquad] = useState(false);
   const [mounted, setMounted] = useState(false);
   const initialized = useRef(false);
 
-  async function loadRankHistory(profile: TFTProfileData, startRankOverride: RankState | null = null) {
+  async function loadRankHistory(profile: TFTProfileData) {
     const puuid = profile.account?.puuid;
     if (!puuid) return;
 
@@ -323,34 +321,10 @@ export default function TFTStatsPage() {
     const tagLine = profile.account.tagLine;
     const fallbackMatches = profile.matchHistory || [];
 
-    if (startRankOverride) {
-      setSimulatingPuuids(prev => ({ ...prev, [puuid]: true }));
-    }
-
     try {
-      let response: Response;
-      if (startRankOverride) {
-        const matchIds = (profile.recentMatches && profile.recentMatches.length > 0
-          ? profile.recentMatches
-          : fallbackMatches.map(m => m.metadata?.match_id).filter(Boolean)
-        ).slice(0, 100);
-
-        response = await fetch('https://tft-proxy.lukethejung.workers.dev/api/tft/rank-track', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            puuid,
-            region,
-            matchIds,
-            startRank: startRankOverride,
-            fetchMissing: false,
-          }),
-        });
-      } else {
-        response = await fetch(
-          `https://tft-proxy.lukethejung.workers.dev/api/tft/rank-history/${region}/${gameName}/${tagLine}`
-        );
-      }
+      const response = await fetch(
+        `https://tft-proxy.lukethejung.workers.dev/api/tft/rank-history/${region}/${gameName}/${tagLine}`
+      );
 
       if (response.ok) {
         const report = (await response.json()) as RankHistoryReport;
@@ -360,18 +334,13 @@ export default function TFTStatsPage() {
         }
       }
     } catch {
-      // Fall through to local estimation when offline or before worker v2.3.0 is deployed
-    } finally {
-      if (startRankOverride) {
-        setSimulatingPuuids(prev => ({ ...prev, [puuid]: false }));
-      }
+      // Fall through to local estimation when offline
     }
 
     const localReport = simulateLocalMatchLog({
       puuid,
       matches: fallbackMatches,
-      startRank: startRankOverride,
-      endRank: startRankOverride ? null : endRank,
+      endRank,
     });
     setRankHistories(prev => ({ ...prev, [puuid]: localReport }));
   }
@@ -1018,8 +987,6 @@ export default function TFTStatsPage() {
                         <RankProgressionPanel
                           key={data.account.puuid}
                           report={rankHistories[data.account.puuid]}
-                          simulating={!!simulatingPuuids[data.account.puuid]}
-                          onSimulateStartRank={(startRank) => loadRankHistory(data, startRank)}
                         />
                       )}
 
