@@ -5,7 +5,7 @@
 export const RANKED_TFT_QUEUE_ID = 1100;
 export const DEFAULT_K_FACTOR = 96;
 export const DEFAULT_START_RATING = 1200;
-export const MAX_SNAPSHOTS_PER_PLAYER = 200;
+export const MAX_SNAPSHOTS_PER_PLAYER = 1000;
 export const SNAPSHOT_KV_PREFIX = "rank_snapshots_";
 
 export const TIER_ORDER = [

@@ -52,7 +52,7 @@ jobs:
                   if isinstance(g, int) and (g not in by_games or g <= max_seed):
                       by_games[g] = snap
 
-              merged = [by_games[g] for g in sorted(by_games.keys())][-200:]
+              merged = [by_games[g] for g in sorted(by_games.keys())][-1000:]
               out_path = pathlib.Path(f"/tmp/merged_{name}.json")
               out_path.write_text(json.dumps(merged))
               print(f"Live: {len(live)} | Seed: {len(seed)} | Merged: {len(merged)} (max totalGames={merged[-1]['totalGames'] if merged else 0})")

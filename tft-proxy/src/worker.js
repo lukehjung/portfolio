@@ -208,7 +208,7 @@ export default {
   // v2.4.0 - Multi-region support with 2-minute sustained rate-limit protection,
   // shared KV TTL caching, Retry-After handling, capped incremental match fetching,
   // Phase 2 Rank Tracking Service (KV snapshots + retroactive MatchLog simulation),
-  // and 15-minute Cron Trigger for automatic exact per-game LP snapshots
+  // and 5-minute Cron Trigger for automatic exact per-game LP snapshots
   async scheduled(event, env, ctx) {
     ctx.waitUntil(pollTrackedAccounts(env));
   },
@@ -246,7 +246,7 @@ export default {
       }
       return new Response(
         JSON.stringify({
-          schedule: "*/15 * * * *",
+          schedule: "*/5 * * * *",
           trackedAccounts: getTrackedAccounts(env).map((a) => `${a.gameName}#${a.tagLine} (${String(a.region || "na").toLowerCase()})`),
           lastRun,
         }),

@@ -10,4 +10,4 @@ binding = "TFT_CACHE"
 id = "2f869c1827eb438eb6a970910d78151b"
 
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["*/5 * * * *"]
