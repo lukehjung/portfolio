@@ -473,20 +473,35 @@ export function buildMatchLog({
     });
   }
 
-  // Decide the starting LP coordinate for the estimated trajectory
+  // Overlay any observed KV snapshot intervals
+  const observedByMatchId = buildObservedIntervals(snapshots, orderedEntries);
+
+  // Decide the starting LP coordinate for the estimated trajectory.
+  // When startRank is omitted, prefer anchoring pre-snapshot games backwards
+  // from the first observed snapshot so the curve meets ground truth seamlessly.
   let inferredStart = false;
   let apexHint = normalizedEnd?.tier || normalizedStart?.tier || "MASTER";
   let startingTotalLp = null;
 
   if (normalizedStart) {
     startingTotalLp = normalizedStart.totalLp;
-  } else if (normalizedEnd) {
-    inferredStart = true;
-    startingTotalLp = Math.max(0, normalizedEnd.totalLp - totalRawDelta);
+  } else {
+    const firstObservedIdx = rawSteps.findIndex((s) =>
+      observedByMatchId.has(s.match.metadata.match_id)
+    );
+    if (firstObservedIdx >= 0) {
+      const firstObs = observedByMatchId.get(rawSteps[firstObservedIdx].match.metadata.match_id);
+      const preObsDelta = rawSteps
+        .slice(0, firstObservedIdx)
+        .reduce((acc, s) => acc + s.rawLpDelta, 0);
+      inferredStart = true;
+      startingTotalLp = Math.max(0, firstObs.prev.totalLp - preObsDelta);
+      apexHint = firstObs.prev.tier || apexHint;
+    } else if (normalizedEnd) {
+      inferredStart = true;
+      startingTotalLp = Math.max(0, normalizedEnd.totalLp - totalRawDelta);
+    }
   }
-
-  // Overlay any observed KV snapshot intervals
-  const observedByMatchId = buildObservedIntervals(snapshots, orderedEntries);
 
   // Pass 2: assemble structured MatchLog with both observed & estimated fields
   const matchLog = [];
