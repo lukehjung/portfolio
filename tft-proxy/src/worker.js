@@ -148,6 +148,17 @@ async function pollTrackedAccounts(env) {
         }
 
         const updated = await appendSnapshotToKv(env.TFT_CACHE, puuid, leagueData, regionLower, latestMatchId);
+        // Mark the cached profile entry expired so the next /profile load picks up the new game immediately
+        try {
+          const rawProfileForExpire = await env.TFT_CACHE.get(profileKey);
+          if (rawProfileForExpire) {
+            const parsedForExpire = JSON.parse(rawProfileForExpire);
+            parsedForExpire.cacheUntil = 0;
+            await env.TFT_CACHE.put(profileKey, JSON.stringify(parsedForExpire));
+          }
+        } catch (e) {
+          // Non-fatal
+        }
         results.push({
           account: label,
           region: regionLower,
@@ -203,7 +214,7 @@ export default {
   },
 
   async fetch(request, env, ctx) {
-    const PROFILE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+    const PROFILE_TTL_MS = 5 * 60 * 1000; // 5 minutes so newly finished games appear quickly
     const PARTIAL_TTL_MS = 2 * 60 * 1000; // 2 minutes when capped or rate-limited
     const REFRESH_COOLDOWN_MS = 2 * 60 * 1000; // Prevent refresh=true spam
     const MAX_NEW_MATCHES_PER_REQUEST = 20; // Keeps uncached lookups well under 100 req / 2 min
@@ -475,8 +486,42 @@ export default {
         missingMatchIds = hydrated.missingMatchIds;
       }
 
-      const currentRank = extractRankedTft(cachedProfile.ranked);
       const snapshots = await loadSnapshotsFromKv(env.TFT_CACHE, puuid);
+
+      // Sync any newer match IDs recorded by the 15-min cron trigger that aren't yet in cachedProfile
+      if (!matchIdsParam && snapshots.length > 0) {
+        const presentIds = new Set(
+          matchesSource.map((m) => m?.metadata?.match_id).filter(Boolean)
+        );
+        const unsyncedIds = snapshots
+          .map((s) => s?.latestMatchId)
+          .filter((id, idx, arr) => id && !presentIds.has(id) && arr.indexOf(id) === idx);
+        if (unsyncedIds.length > 0) {
+          const hydratedExtra = await hydrateMatchesByIds(
+            unsyncedIds,
+            getRegionalRouting(regionLower),
+            { "X-Riot-Token": env.RIOT_API_KEY },
+            { fetchMissing: true, maxNewMatches: 10 }
+          );
+          matchesSource = [...matchesSource, ...hydratedExtra.matches];
+          missingMatchIds = [...missingMatchIds, ...hydratedExtra.missingMatchIds];
+        }
+      }
+
+      const cachedRank = extractRankedTft(cachedProfile.ranked);
+      const latestSnap = snapshots.length > 0 ? snapshots[snapshots.length - 1] : null;
+      const currentRank =
+        latestSnap && (!cachedRank || latestSnap.totalGames >= cachedRank.totalGames)
+          ? {
+              tier: latestSnap.tier,
+              division: latestSnap.division,
+              lp: latestSnap.lp,
+              totalLp: latestSnap.totalLp,
+              wins: latestSnap.wins,
+              losses: latestSnap.losses,
+              totalGames: latestSnap.totalGames,
+            }
+          : cachedRank;
 
       const report = buildMatchLog({
         puuid,
